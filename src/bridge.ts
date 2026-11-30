@@ -326,7 +326,8 @@ const MAX_HELD_MESSAGES = 1000;
  * Was 300, and 300 seconds of WORK is not a sign of anything wrong: a turn
  * streaming tool results continuously for five minutes is in the healthiest
  * state a long turn has, and it was killed anyway, punctually, mid-work. The
- * bound that separates stuck from busy is silence, below. This one stays as a
+ * bound that separates stuck from busy is silence (DEFAULT_SILENCE_TIMEOUT_SECONDS,
+ * in providers/env.ts, where the addendum naming it reads it too). This one stays as a
  * ceiling and is now high enough to be one.
  */
 const DEFAULT_REQUEST_TIMEOUT_SECONDS = 86400;
