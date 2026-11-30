@@ -52,6 +52,8 @@ interface Watched {
   path: string;
   lastSize: number;
   lastLoggedAt: number;
+  /** When it started being watched, or last grew. */
+  lastActivityAt: number;
 }
 
 export interface TaskOutputWatch {
@@ -63,6 +65,8 @@ export interface TaskOutputWatch {
   ended(taskId: string): void;
   /** The turn is over: stop everything. Idempotent. */
   stop(): void;
+  /** When a watched task's output last grew (or watching began); undefined if not watched. */
+  lastActivityAt(taskId: string): number | undefined;
 }
 
 /**
@@ -114,6 +118,7 @@ export function createTaskOutputWatch(opts: {
         if (err !== null || st.size <= entry.lastSize) return;
         entry.lastSize = st.size;
         const now = Date.now();
+        entry.lastActivityAt = now;
         if (now - entry.lastLoggedAt >= LOG_EVERY_MS) {
           entry.lastLoggedAt = now;
           opts.log.info('Background task output grew — counting it as activity', {
@@ -146,7 +151,7 @@ export function createTaskOutputWatch(opts: {
 
         return;
       }
-      watched.set(taskId, { path, lastSize: 0, lastLoggedAt: 0 });
+      watched.set(taskId, { path, lastSize: 0, lastLoggedAt: 0, lastActivityAt: Date.now() });
       opts.log.debug('Watching background task output for activity', {
         requestId: opts.requestId, taskId, path, intervalMs,
       });
@@ -158,6 +163,7 @@ export function createTaskOutputWatch(opts: {
       }
       if (watched.delete(taskId)) syncTimer();
     },
+    lastActivityAt: (taskId) => watched.get(taskId)?.lastActivityAt,
     stop: () => {
       stopped = true;
       awaitingPath.clear();

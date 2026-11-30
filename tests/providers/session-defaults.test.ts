@@ -187,11 +187,34 @@ describe('a turn that keeps its input open (accepts_input)', () => {
     // The old wording ("no output at all") was read as including a task's own
     // log lines, which did not count then. They do now, when they keep growing.
     expect(flat).not.toContain('no output at all');
-    expect(flat).toContain('nothing makes progress');
     expect(flat).toContain('a background command that keeps writing output');
     expect(flat).toContain('a subagent that keeps working');
     expect(flat).toContain('a command that has gone quiet does not');
-    expect(flat).toContain('never start one that is meant to run indefinitely');
+    expect(flat).toContain('Never start one that is meant to run indefinitely');
+  });
+
+  it('asks for visible progress output, and describes the check-in rather than a stop', () => {
+    const text = buildBridgeAddendum(resolveBridgeEnv(undefined, { acceptsInput: true }).values, { acceptsInput: true });
+    const flat = text.replace(/\s+/g, ' ');
+
+    expect(flat).toContain('`cmd 2>&1 | tee file` rather than `cmd > file`');
+    expect(flat).toContain('progress or verbose output');
+    expect(flat).toContain('the bridge checks in with you');
+    expect(flat).toContain('from the bridge, not from the person');
+    expect(flat).toContain('It is not a request to stop anything');
+    expect(flat).toContain('first verify');
+    expect(flat).toContain('If you do not respond to a check-in at all, the turn is stopped');
+    expect(flat).not.toContain('every background task dies with it');
+  });
+
+  it('says the turn is stopped, as before, on a bridge that runs --silence-action stop', () => {
+    const values = resolveBridgeEnv(undefined, { acceptsInput: true }).values;
+    const flat = buildBridgeAddendum(values, { acceptsInput: true, silenceAction: 'stop' }).replace(/\s+/g, ' ');
+
+    expect(flat).toContain('The turn is stopped after a long stretch in which nothing makes progress');
+    expect(flat).toContain('every background task dies with it');
+    expect(flat).not.toContain('checks in with you');
+    expect(flat).toContain('rather than `cmd > file`');
   });
 
   it('still forbids detaching work from the turn, in every mode', () => {

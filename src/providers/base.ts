@@ -8,6 +8,7 @@
 import { ChildProcess, ChildProcessByStdio, spawn } from 'node:child_process';
 import { Interface as ReadlineInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
+import type { SilenceAction } from './silence-check-in.js';
 import type {
   ModelInfo,
   AiRequestMessage,
@@ -65,6 +66,13 @@ export interface ExecutionContext {
   requestTimeoutSeconds: number;
   /** Seconds of silence after which the CLI is presumed wedged. 0 disables. */
   silenceTimeoutSeconds: number;
+  /**
+   * What a silent stretch leads to on an input-open Claude turn whose main
+   * assistant waits on background work: a check-in written to the assistant
+   * (`check_in`, the default when absent) or the old stop (`stop`). The
+   * operator's choice (`--silence-action`); see silence-check-in.ts.
+   */
+  silenceAction?: SilenceAction;
   /** CLI session ID if resuming, or null for new session. */
   cliSessionId: string | null;
   /**
@@ -169,7 +177,7 @@ export function createFinalizer(opts: {
   onAbort: () => void;
   onBeforeFinalize?: () => void;
   /** Why the CLI was killed on purpose, if it was. */
-  getTimeout?: () => { reason: string; limitSeconds: number } | null;
+  getTimeout?: () => { reason: string; limitSeconds: number; checkInUnanswered?: boolean } | null;
   /**
    * Last chance to end the turn properly when the CLI exited cleanly without
    * one of our terminal events.
@@ -235,9 +243,15 @@ export function createFinalizer(opts: {
         event: 'error',
         data: {
           code: timedOut.reason,
-          message: timedOut.reason === 'silence_timeout_exceeded'
-            ? `The ${opts.providerName} CLI produced nothing for ${timedOut.limitSeconds}s and was stopped.`
-            : `The ${opts.providerName} CLI ran past the ${timedOut.limitSeconds}s limit and was stopped.`,
+          // Same code either way (a server keys on it), but the person is
+          // told which it was: a check-in the assistant never answered means
+          // the CLI itself hung, not merely the background work it waited on.
+          message: timedOut.reason !== 'silence_timeout_exceeded'
+            ? `The ${opts.providerName} CLI ran past the ${timedOut.limitSeconds}s limit and was stopped.`
+            : timedOut.checkInUnanswered === true
+              ? `Background work went quiet, the bridge checked in with the assistant, and the ${opts.providerName} CLI `
+                + `did not respond within ${timedOut.limitSeconds}s, so it was stopped.`
+              : `The ${opts.providerName} CLI produced nothing for ${timedOut.limitSeconds}s and was stopped.`,
           limit_seconds: timedOut.limitSeconds,
         },
       });

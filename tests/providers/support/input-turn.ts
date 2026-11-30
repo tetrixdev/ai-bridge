@@ -20,6 +20,7 @@ import { ClaudeAdapter } from '../../../src/providers/claude.js';
 import type { AdapterStreamEvent, SpawnOptions } from '../../../src/providers/base.js';
 import type { AiRequestMessage } from '../../../src/protocol/types.js';
 import { TurnInputPort } from '../../../src/providers/turn-input.js';
+import type { SilenceAction } from '../../../src/providers/silence-check-in.js';
 
 export const FIXTURES = fileURLToPath(new URL('../fixtures/', import.meta.url));
 
@@ -157,6 +158,8 @@ export async function runInputTurn(opts: {
   requestTimeoutSeconds?: number;
   /** How long a waiting helper may take to be resumed; the adapter's own (30 s) by default. */
   helperResumeWindowMs?: number;
+  /** What a silent stretch leads to; the adapter's default (check-in) when absent. */
+  silenceAction?: SilenceAction;
 }): Promise<InputTurn> {
   const scratch = mkdtempSync(join(tmpdir(), 'input-turn-'));
   const stepsPath = join(scratch, 'steps.json');
@@ -220,6 +223,7 @@ export async function runInputTurn(opts: {
       signal: opts.signal ?? new AbortController().signal,
       requestTimeoutSeconds: opts.requestTimeoutSeconds ?? 60,
       silenceTimeoutSeconds: opts.silenceTimeoutSeconds ?? 0,
+      ...(opts.silenceAction !== undefined ? { silenceAction: opts.silenceAction } : {}),
       cliSessionId: opts.cliSessionId ?? null,
       attachmentDir: null,
       bridgeEnv: {},

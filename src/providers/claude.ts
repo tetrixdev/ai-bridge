@@ -54,6 +54,7 @@ import { ProviderAdapter, createFinalizer, type ExecutionContext, type AdapterSt
 import { applyClaudeToken } from './claude-token.js';
 import { buildSpawnEnv, appendStderr, formatStderrMessage, resolveSystemPrompt } from './env.js';
 import { startTurnTimeouts, clearRequestTimeout, type TurnTimeouts } from './timeout.js';
+import { checkInGapSeconds, checkInMessage, DEFAULT_SILENCE_ACTION } from './silence-check-in.js';
 import { BRIDGE_MCP_SERVER_NAME, writeClaudeMcpConfig } from '../mcp/cli-config.js';
 import { resumeAwareErrorCode } from './session-error.js';
 import {
@@ -481,7 +482,8 @@ export class ClaudeAdapter extends ProviderAdapter {
        */
       const taskOutput = createTaskOutputWatch({
         silenceSeconds: context.silenceTimeoutSeconds,
-        onGrowth: () => { timeouts?.notice(); },
+        // Progress of the work itself: resets the check-in backoff too.
+        onGrowth: () => { timeouts?.notice('progress'); },
         log,
         requestId,
       });
@@ -666,6 +668,14 @@ export class ClaudeAdapter extends ProviderAdapter {
           || (task.phase === 'updated' && task.status !== 'running' && task.status !== 'pending')) {
           const wasRunning = runningTasks.delete(task.task_id);
           taskOutput.ended(task.task_id);
+          // Background work ending is progress for the check-in backoff. A
+          // foreground command the assistant runs is not: checking a silent
+          // task means running a few, and they must not reset the gap.
+          const ended = startedTasks.get(task.task_id);
+          if (wasRunning && (mainBackgroundTasks.has(task.task_id) || ended?.ownedBySubagent === true
+            || ended?.taskType === 'local_agent')) {
+            timeouts?.notice('progress');
+          }
           if (startedTasks.get(task.task_id)?.taskType === 'local_agent') {
             if (task.status === 'completed') {
               // Stopped with its own work still running: waiting, not done.
@@ -943,6 +953,59 @@ export class ClaudeAdapter extends ProviderAdapter {
       };
 
       /**
+       * The silence bound ran out with the main assistant idle and background
+       * work still running: check in with the assistant instead of stopping
+       * the turn (silence-check-in.ts). Written to stdin like a person's
+       * mid-turn message, so the CLI hands it to the assistant at once; its
+       * echo matches no pending message and is passed over. Not through the
+       * port: it is not the person's, and must never be reported as their
+       * `user_input` or held against the terminal rule.
+       */
+      const silenceAction = context.silenceAction ?? DEFAULT_SILENCE_ACTION;
+      const canCheckIn = (): boolean => acceptsInput && silenceAction === 'check_in'
+        && !stdinClosed && !settled && openingTakenIn && mainState === 'idle'
+        && runningTasks.size > 0 && (port?.pendingCount() ?? 0) === 0
+        && child.stdin !== null && !child.stdin.destroyed && child.stdin.writable;
+      /** The running task that has been quiet the longest, and since when. */
+      const quietestTask = (): { taskId: string; since: number } | null => {
+        let best: { taskId: string; since: number } | null = null;
+        for (const taskId of runningTasks) {
+          const task = startedTasks.get(taskId);
+          // A helper reports a heartbeat while it works; a shell command does not.
+          if (task?.taskType === 'local_agent' && runningTasks.size > 1) continue;
+          const since = taskOutput.lastActivityAt(taskId) ?? task?.startedAt ?? Date.now();
+          if (best === null || since < best.since) best = { taskId, since };
+        }
+
+        return best;
+      };
+      const deliverCheckIn = (sent: number): boolean => {
+        if (!canCheckIn()) return false;
+        const quiet = quietestTask();
+        const silentSeconds = quiet === null ? context.silenceTimeoutSeconds : (Date.now() - quiet.since) / 1000;
+        const text = checkInMessage({
+          description: quiet === null ? undefined : startedTasks.get(quiet.taskId)?.description,
+          silentSeconds,
+          othersRunning: Math.max(0, runningTasks.size - 1),
+        });
+        try {
+          child.stdin!.write(userMessageFrame(text));
+        } catch (err) {
+          log.warn('Could not write the silence check-in — stopping the turn instead', {
+            requestId, error: err instanceof Error ? err.message : String(err),
+          });
+
+          return false;
+        }
+        log.info('Background work silent — checked in with the assistant instead of stopping the turn', {
+          requestId, taskId: quiet?.taskId, silentSeconds: Math.round(silentSeconds), checkIn: sent + 1,
+          running: runningTasks.size,
+        });
+
+        return true;
+      };
+
+      /**
        * Start taking messages. Called at the CLI's FIRST `system/init`, not at
        * spawn: until then the CLI may yet fail before it has a session — a
        * resumed session it cannot find ends the process there — and a message
@@ -957,7 +1020,7 @@ export class ClaudeAdapter extends ProviderAdapter {
           (frame) => { stdin.write(frame); },
           // An accepted message is activity: the person is talking to the
           // turn, whatever the CLI is doing.
-          () => { timeouts?.notice(); },
+          () => { timeouts?.notice('progress'); },
         );
       };
 
@@ -969,6 +1032,13 @@ export class ClaudeAdapter extends ProviderAdapter {
         silenceSeconds: context.silenceTimeoutSeconds,
         requestSeconds: context.requestTimeoutSeconds,
         onSilence: () => softEndOnSilence(),
+        ...(acceptsInput && silenceAction === 'check_in' ? {
+          checkIn: {
+            eligible: canCheckIn,
+            deliver: deliverCheckIn,
+            gapSeconds: (sent: number) => checkInGapSeconds(context.silenceTimeoutSeconds, sent),
+          },
+        } : {}),
         onFire: (reason, limitSeconds) => {
           log.warn('Turn timed out — killing claude process', {
             requestId,
@@ -1048,7 +1118,7 @@ export class ClaudeAdapter extends ProviderAdapter {
           const limitSeconds = timeouts?.limit();
 
           return reason && limitSeconds !== null && limitSeconds !== undefined
-            ? { reason, limitSeconds }
+            ? { reason, limitSeconds, checkInUnanswered: timeouts?.checkInUnanswered() === true }
             : null;
         },
         // The CLI exited cleanly having produced only results we judged to be
@@ -1962,6 +2032,10 @@ interface StartedTask {
    * which does not let such a command hold the turn open once no helper is left.
    */
   ownedBySubagent: boolean;
+  /** What the CLI called it at start (a helper's task, a command's description). */
+  description?: string | undefined;
+  /** When this process saw it start, for the silence check-in. */
+  startedAt?: number;
 }
 
 /** The CLI's `system` subtypes for a task's life, and the phase each becomes. */
@@ -2045,6 +2119,8 @@ function taskEventFrom(frame: Record<string, unknown>, started: Map<string, Star
       toolUseId,
       taskType: strOf(frame, 'task_type'),
       ownedBySubagent: frame['owned_by_subagent'] === true,
+      description: strOf(frame, 'description'),
+      startedAt: Date.now(),
     };
     started.set(taskId, known);
   } else if (known !== undefined) {

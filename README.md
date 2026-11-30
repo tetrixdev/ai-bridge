@@ -228,6 +228,7 @@ are left where they are.
 | `--no-self-update` | `AI_BRIDGE_SELF_UPDATE=0` | Do not follow the version the server asks for; pin `AI_BRIDGE_VERSION` by hand. See [Following the server's version](#following-the-servers-version) |
 | `--allow-web-search` | | Permit the server to give an isolated Claude turn Claude Code's built-in `WebSearch` tool, and no other built-in (`options.web_search`). **Off unless you pass it.** See [Web search](#web-search) |
 | `--machine-secrets` | `AI_BRIDGE_MACHINE_SECRETS=1` | Permit the server to manage the secret store on this machine (`~/.ai-bridge/secrets`): list, add or replace, describe, remove; never read a value. **Off unless you pass it.** See [Machine secrets](#machine-secrets-off-unless---machine-secrets) |
+| `--silence-action <action>` | `AI_BRIDGE_SILENCE_ACTION` | What happens when a turn has produced nothing for `silence_timeout` while the assistant waits on background work. `check-in` (default): the bridge writes the assistant a check-in asking it to verify the work and decide, and stops the turn only if the assistant itself does not respond. `stop`: stop the turn straight away, as before. Input-open Claude turns only; see decision 0024 |
 | `--keep-attachments` | | Keep downloaded attachments after a turn instead of deleting them. Debugging aid |
 | `--mcp-upstreams <file>` | `AI_BRIDGE_MCP_UPSTREAMS` | MCP servers this bridge connects to itself and offers to the CLI, with their MCP Apps views passed to the web application. See [MCP servers of your own](#mcp-servers-of-your-own-mcp-apps) |
 

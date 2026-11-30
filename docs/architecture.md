@@ -64,7 +64,9 @@ All on the operator's machine, inside or started by one Node process:
 ## Key concepts
 
 - **Turn**: one `ai_request`, run as one CLI process, ending in `done`,
-  `error` or `cancelled`. Bounded by silence rather than total duration.
+  `error` or `cancelled`. Bounded by silence rather than total duration; on an
+  input-open turn waiting on background work, silence leads to a check-in with
+  the assistant first (decision 0024).
 - **Session id**: the CLI's own resumable session; the server stores it and
   sends it back (decision 0002).
 - **Posture** (`cli_isolation`): `isolated`, `workspace` or `native`; what the

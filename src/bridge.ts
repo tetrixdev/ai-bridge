@@ -115,6 +115,7 @@ import { clampRequestTimeout, clampSilenceTimeout, clampHeartbeat, toSeconds } f
 import { FatalBridgeError, RequestRefusal } from './errors.js';
 import { replaceLoneSurrogates } from './providers/result-text.js';
 import { StreamOutbox } from './protocol/outbox.js';
+import { DEFAULT_SILENCE_ACTION, type SilenceAction } from './providers/silence-check-in.js';
 
 export { FatalBridgeError } from './errors.js';
 
@@ -239,6 +240,13 @@ export interface BridgeOptions {
    * only then.
    */
   webSearch?: boolean;
+  /**
+   * What a silent stretch on an input-open Claude turn leads to while its
+   * main assistant waits on background work: `check_in` (default) writes a
+   * check-in to the assistant, `stop` stops the turn as before. The operator's
+   * choice (`--silence-action`); see src/providers/silence-check-in.ts.
+   */
+  silenceAction?: SilenceAction;
   /**
    * Machine secrets (decision 0020): the operator passed `--machine-secrets`,
    * so the server may manage the store in `~/.ai-bridge/secrets`. Absent or
@@ -640,6 +648,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   private readonly allowNative: boolean;
   /** Whether the operator lets a request ask for web search (`--allow-web-search`). */
   private readonly webSearch: boolean;
+  private readonly silenceAction: SilenceAction;
   /** The machine's secret store (`--machine-secrets`), or null when machine secrets are off. */
   private readonly machineSecrets: MachineSecrets | null;
   /** MCP Apps: MCP servers this bridge connects to itself (src/mcp/upstream.ts). */
@@ -761,6 +770,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     this.spaceFiles = new SpaceFiles(this.allowedRootPaths, this.servedFiles);
     this.allowNative = options.allowNative ?? false;
     this.webSearch = options.webSearch ?? false;
+    this.silenceAction = options.silenceAction ?? DEFAULT_SILENCE_ACTION;
     this.secretsSweepMs = options.secretsSweepMs ?? MACHINE_SECRETS_SWEEP_MS;
     this.machineSecrets = options.machineSecrets
       ? new MachineSecrets({
@@ -3175,7 +3185,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       const bridgePrompt = resolveBridgeAddendum(
         request.bridge_prompt,
         bridgeEnvResolution.values,
-        { acceptsInput },
+        { acceptsInput, silenceAction: this.silenceAction },
       );
       if (bridgeEnvResolution.rejected.length > 0) {
         log.warn('Dropping env keys the bridge does not allow', {
@@ -3201,6 +3211,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
         signal,
         requestTimeoutSeconds: this.serverConfig.request_timeout,
         silenceTimeoutSeconds: this.serverConfig.silence_timeout ?? DEFAULT_SILENCE_TIMEOUT_SECONDS,
+        silenceAction: this.silenceAction,
         cliSessionId,
         attachmentDir: saved.length > 0 ? attachmentDirFor(request_id) : null,
         bridgeEnv: bridgeEnvResolution.values,

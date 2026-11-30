@@ -234,3 +234,15 @@ describe('machine secrets (--machine-secrets, decision 0020)', () => {
     }
   });
 });
+
+describe('what silence on a waiting turn leads to (--silence-action)', () => {
+  it('is a check-in unless the operator asks for the old stop', () => {
+    expect(resolveOperatorPosture(options(), SERVER, {}).silenceAction).toBe('check_in');
+    expect(resolveOperatorPosture(options({ silenceAction: 'stop' }), SERVER, {}).silenceAction).toBe('stop');
+    expect(resolveOperatorPosture(options({ silenceAction: 'check-in' }), SERVER, {}).silenceAction).toBe('check_in');
+  });
+
+  it('refuses a value it does not know rather than picking one', () => {
+    expect(() => resolveOperatorPosture(options({ silenceAction: 'kil' }), SERVER, {})).toThrow(/--silence-action/);
+  });
+});

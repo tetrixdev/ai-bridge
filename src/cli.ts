@@ -33,6 +33,7 @@ import { listClaudeLogins, runningClaudeProcesses, saveClaudeLogin, useClaudeLog
 import { CLAUDE_TOKEN_KEY, listClaudeTokens, loadClaudeToken, useClaudeToken, useClaudeTokenFile } from './providers/claude-token.js';
 import { registerSecretCommands } from './secrets/cli.js';
 import { defaultSecretsDir } from './secrets/store.js';
+import { parseSilenceAction, type SilenceAction } from './providers/silence-check-in.js';
 import { installBridge, listBridges, pathsFor, readEnvFile, uninstallBridge } from './service/index.js';
 import { envSwitch } from './service/config.js';
 import { SelfUpdater } from './selfupdate/updater.js';
@@ -61,6 +62,8 @@ export interface OperatorPosture {
   webSearch: boolean;
   /** Whether a server may manage this machine's secret store (--machine-secrets, decision 0020). */
   machineSecrets: boolean;
+  /** What a silent stretch on a waiting turn leads to (--silence-action). */
+  silenceAction: SilenceAction;
 }
 
 /** Just the option fields this mapping reads. */
@@ -73,6 +76,8 @@ export interface OperatorOptions extends AttachmentOptionValues {
   allowWebSearch?: boolean;
   /** true from `--machine-secrets` (or AI_BRIDGE_MACHINE_SECRETS=1); absent or false means off. */
   machineSecrets?: boolean;
+  /** `--silence-action` (or AI_BRIDGE_SILENCE_ACTION): check-in (default) or stop. */
+  silenceAction?: string | undefined;
   /** The install this run is, when a service started it: from AI_BRIDGE_NAME
    *  or the env file. It keeps one install's attachment store from another's. */
   installName?: string | undefined;
@@ -110,6 +115,9 @@ export function resolveOperatorPosture(
     // the command line works the same under systemd, launchd and by hand.
     webSearch: opts.allowWebSearch === true,
     machineSecrets: opts.machineSecrets === true,
+    // A typo throws here (the caller reports and exits) rather than quietly
+    // picking one behaviour.
+    silenceAction: parseSilenceAction(opts.silenceAction),
   };
 }
 
@@ -235,6 +243,14 @@ program
     envSwitch(process.env['AI_BRIDGE_MACHINE_SECRETS']),
   )
   .option(
+    '--silence-action <action>',
+    'What happens when a turn has produced nothing for the silence bound while the assistant waits on background '
+    + 'work: "check-in" (default) writes the assistant a check-in asking it to verify the work and decide, and stops '
+    + 'the turn only if the assistant itself does not respond; "stop" stops the turn straight away, as it used to '
+    + '(or set AI_BRIDGE_SILENCE_ACTION).',
+    process.env['AI_BRIDGE_SILENCE_ACTION'] || undefined,
+  )
+  .option(
     '--keep-attachments',
     'Keep downloaded attachments after a turn instead of deleting them. Debugging aid.',
     false,
@@ -268,7 +284,7 @@ program
     deviceLabel?: string; deviceMode: string; identityFile: string; localDataDir: string;
     allowDir: string[]; api?: string; keepAttachments: boolean; allowNative: boolean;
     envFile?: string; installName?: string; selfUpdate: boolean; mcpUpstreams?: string;
-    allowWebSearch: boolean; machineSecrets: boolean;
+    allowWebSearch: boolean; machineSecrets: boolean; silenceAction?: string;
   } & AttachmentOptionValues) => {
     opts.installName = process.env['AI_BRIDGE_NAME'] || undefined;
     // Before anything reads server or token. The file is the lowest precedence
@@ -615,6 +631,7 @@ program
       allowNative: operatorPosture.allowNative,
       webSearch: operatorPosture.webSearch,
       machineSecrets: operatorPosture.machineSecrets,
+      silenceAction: operatorPosture.silenceAction,
       ...(mcpUpstreams ? { mcpUpstreams } : {}),
     });
 

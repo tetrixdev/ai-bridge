@@ -10,6 +10,7 @@ import { mkdtempSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { CliIsolation } from '../protocol/types.js';
+import { DEFAULT_SILENCE_ACTION, type SilenceAction } from './silence-check-in.js';
 
 /** Maximum stderr buffer size (10 KB). */
 const MAX_STDERR_BYTES = 10 * 1024;
@@ -359,9 +360,9 @@ export interface BridgePromptSpec {
  */
 export function buildBridgeAddendum(
   values: Record<string, string | null>,
-  mode: { acceptsInput?: boolean } = {},
+  mode: { acceptsInput?: boolean; silenceAction?: SilenceAction } = {},
 ): string {
-  if (mode.acceptsInput === true) return buildInputTurnAddendum(values);
+  if (mode.acceptsInput === true) return buildInputTurnAddendum(values, mode.silenceAction ?? DEFAULT_SILENCE_ACTION);
 
   const lines: string[] = [
     "## How this session runs",
@@ -444,7 +445,7 @@ export function buildBridgeAddendum(
  * work from the turn — a detached process is outside everything this mode
  * tracks, so it is still never collected.
  */
-function buildInputTurnAddendum(values: Record<string, string | null>): string {
+function buildInputTurnAddendum(values: Record<string, string | null>, silenceAction: SilenceAction): string {
   const lines: string[] = [
     "## How this session runs",
     "",
@@ -464,13 +465,33 @@ function buildInputTurnAddendum(values: Record<string, string | null>): string {
       "- **A background task that fails or is stopped is reported to you**, with the",
       "  file its output was written to. Read that file, and re-run the task if the",
       "  work still needs doing. Never claim a result a task has not reported yet.",
-      "- **A background command must end.** The turn is stopped after a long",
-      "  stretch in which nothing makes progress. Your own messages and tool calls",
-      "  count as progress, and so do a background command that keeps writing",
-      "  output and a subagent that keeps working; a command that has gone quiet",
-      "  does not. So never start one that is meant to run indefinitely, such as a",
-      "  server or a file watcher.",
+      "- **A background command must end.** Never start one that is meant to run",
+      "  indefinitely, such as a server or a file watcher.",
+      "- **Keep a background command's progress visible.** Your own messages and",
+      "  tool calls count as progress, and so do a background command that keeps",
+      "  writing output and a subagent that keeps working; a command that has gone",
+      "  quiet does not. So send output where it can be seen growing: `cmd 2>&1 | tee",
+      "  file` rather than `cmd > file`, and turn on the tool's progress or verbose",
+      "  output where it has one.",
     );
+    if (silenceAction === 'check_in') {
+      lines.push(
+        "- **When background work goes quiet for a long stretch, the bridge checks",
+        "  in with you.** You get a message that says it is from the bridge, not from",
+        "  the person; nothing is stopped. It is not a request to stop anything:",
+        "  first verify (the output file, whether the process or container still",
+        "  uses CPU or writes files, its logs), then decide on that evidence: keep",
+        "  waiting, or change something. Stop the work only if the evidence shows it",
+        "  is stuck or doing the wrong thing, and tell the person in one line what you",
+        "  found and decided. If you do not respond to a check-in at all, the turn is",
+        "  stopped.",
+      );
+    } else {
+      lines.push(
+        "- **The turn is stopped after a long stretch in which nothing makes",
+        "  progress**, and every background task dies with it.",
+      );
+    }
   } else {
     lines.push(
       "- **Background shell commands are disabled here.** Run commands in the",
@@ -633,7 +654,7 @@ export interface ResolvedBridgePrompt {
 export function resolveBridgeAddendum(
   spec: BridgePromptSpec | null | undefined,
   values: Record<string, string | null>,
-  turn: { acceptsInput?: boolean } = {},
+  turn: { acceptsInput?: boolean; silenceAction?: SilenceAction } = {},
 ): ResolvedBridgePrompt {
   const mode = spec?.mode ?? 'default';
   const serverTextRaw = spec?.text ?? null;
