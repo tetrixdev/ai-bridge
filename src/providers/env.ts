@@ -323,6 +323,53 @@ function backgroundTasksEnabled(values: Record<string, string | null>): boolean 
 }
 
 /**
+ * How long a turn may produce nothing before the bridge stops it, when the
+ * server set no `silence_timeout` of its own. The bridge's default, and what
+ * the addendum names when a caller does not pass the configured bound.
+ */
+export const DEFAULT_SILENCE_TIMEOUT_SECONDS = 900;
+
+/** A silence bound in words, as the addendum states it: "15 minutes", "90 seconds", "2 hours". */
+export function describeSilenceBound(seconds: number): string {
+  seconds = Math.round(seconds);
+  const unit = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
+  if (seconds >= 3600 && seconds % 3600 === 0) return unit(seconds / 3600, 'hour');
+  if (seconds >= 60 && seconds % 60 === 0) return unit(seconds / 60, 'minute');
+  return unit(seconds, 'second');
+}
+
+/**
+ * The rule that keeps a background command's output where the bridge can see
+ * it, worded for the main assistant or for a helper. Null when silence is not
+ * bounded (0), since nothing then stops a quiet command.
+ *
+ * Why it exists: the silence clock counts a background command's output file
+ * GROWING (task-output-watch.ts), and a command redirected with `> file`
+ * writes nothing to that file. Healthy test runs and builds were stopped as
+ * silent this way. `| tee` alone would report tee's exit status and hide a
+ * failing run, hence `pipefail` in the one place a pipe is suggested.
+ */
+function visibleOutputRule(silenceSeconds: number, who: 'main' | 'helper'): string[] | null {
+  if (!Number.isFinite(silenceSeconds) || Math.round(silenceSeconds) <= 0) return null;
+  const bound = describeSilenceBound(silenceSeconds);
+  const stopped = who === 'main'
+    ? 'the turn can be stopped, the command with it.'
+    : 'the turn can be stopped, your work with it.';
+  return [
+    "- **Keep a background command's output visible.** The bridge sees only a",
+    `  command's output, never inside it: one that writes nothing for ${bound}`,
+    `  looks hung, and ${stopped}`,
+    "  So let the tool capture the output rather than redirecting it with",
+    "  `> <file>`, and turn on progress or verbose output for long steps (tests,",
+    "  builds, migrations). To keep a log of your own as well, use",
+    "  `set -o pipefail; <command> 2>&1 | tee <file>`: without `pipefail` the pipe",
+    "  reports tee's success, and a failing run looks passed. Check that a",
+    "  background command really does what you meant (the right process started,",
+    "  and it will end) rather than assuming it.",
+  ];
+}
+
+/**
  * Longest server-supplied addendum the bridge will carry, announced in hello as
  * `bridge_prompt_max_bytes`. Bridges before that field took 8 KB.
  */
@@ -359,9 +406,11 @@ export interface BridgePromptSpec {
  */
 export function buildBridgeAddendum(
   values: Record<string, string | null>,
-  mode: { acceptsInput?: boolean } = {},
+  mode: { acceptsInput?: boolean; silenceSeconds?: number } = {},
 ): string {
-  if (mode.acceptsInput === true) return buildInputTurnAddendum(values);
+  if (mode.acceptsInput === true) {
+    return buildInputTurnAddendum(values, mode.silenceSeconds ?? DEFAULT_SILENCE_TIMEOUT_SECONDS);
+  }
 
   const lines: string[] = [
     "## How this session runs",
@@ -378,6 +427,7 @@ export function buildBridgeAddendum(
       "  this turn.** Nothing on the far side collects a process that outlives the",
       "  turn that started it, so use one only for work you will also finish reading",
       "  before you answer.",
+      ...(visibleOutputRule(mode.silenceSeconds ?? DEFAULT_SILENCE_TIMEOUT_SECONDS, 'main') ?? []),
       "- **Do not detach work from the turn with `&`, `nohup`, `disown` or",
       "  `setsid`.** The process is re-parented to init, nothing reaps it, and",
       "  nobody is told it exists.",
@@ -444,7 +494,7 @@ export function buildBridgeAddendum(
  * work from the turn — a detached process is outside everything this mode
  * tracks, so it is still never collected.
  */
-function buildInputTurnAddendum(values: Record<string, string | null>): string {
+function buildInputTurnAddendum(values: Record<string, string | null>, silenceSeconds: number): string {
   const lines: string[] = [
     "## How this session runs",
     "",
@@ -470,6 +520,7 @@ function buildInputTurnAddendum(values: Record<string, string | null>): string {
       "  output and a subagent that keeps working; a command that has gone quiet",
       "  does not. So never start one that is meant to run indefinitely, such as a",
       "  server or a file watcher.",
+      ...(visibleOutputRule(silenceSeconds, 'main') ?? []),
     );
   } else {
     lines.push(
@@ -519,7 +570,10 @@ function buildInputTurnAddendum(values: Record<string, string | null>): string {
  * same in both turn modes, since a helper's own life is the same in both;
  * only whether background commands exist follows the environment.
  */
-export function buildHelperAddendum(values: Record<string, string | null>): string {
+export function buildHelperAddendum(
+  values: Record<string, string | null>,
+  opts: { silenceSeconds?: number } = {},
+): string {
   const lines: string[] = [
     "## How this session runs",
     "",
@@ -535,6 +589,7 @@ export function buildHelperAddendum(values: Record<string, string | null>): stri
       "- **Finish what you start in the background before you return.** Wait for",
       "  every background command or subagent you started to end, or stop it, and",
       "  read its result yourself. Never return a result one has not reported yet.",
+      ...(visibleOutputRule(opts.silenceSeconds ?? DEFAULT_SILENCE_TIMEOUT_SECONDS, 'helper') ?? []),
     );
   } else {
     lines.push(
@@ -633,14 +688,14 @@ export interface ResolvedBridgePrompt {
 export function resolveBridgeAddendum(
   spec: BridgePromptSpec | null | undefined,
   values: Record<string, string | null>,
-  turn: { acceptsInput?: boolean } = {},
+  turn: { acceptsInput?: boolean; silenceSeconds?: number } = {},
 ): ResolvedBridgePrompt {
   const mode = spec?.mode ?? 'default';
   const serverTextRaw = spec?.text ?? null;
   const serverText = serverTextRaw !== null && serverTextRaw !== '';
   const addendum = buildBridgeAddendum(values, turn);
 
-  const helper = buildHelperAddendum(values);
+  const helper = buildHelperAddendum(values, { silenceSeconds: turn.silenceSeconds });
 
   // `append` text is an addition about how the session runs, and a helper runs
   // commands in it too, so it rides after the helper section. `replace` text

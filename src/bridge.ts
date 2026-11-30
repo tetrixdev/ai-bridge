@@ -72,6 +72,7 @@ import { resolveWorkingDir, WORKING_DIR_CHANGED } from './workspace/resolve.js';
 import {
   resolveBridgeEnv,
   resolveBridgeAddendum,
+  DEFAULT_SILENCE_TIMEOUT_SECONDS,
   validateBridgePrompt,
   BRIDGE_PROMPT_INVALID,
   MAX_BRIDGE_PROMPT_BYTES,
@@ -325,13 +326,11 @@ const MAX_HELD_MESSAGES = 1000;
  * Was 300, and 300 seconds of WORK is not a sign of anything wrong: a turn
  * streaming tool results continuously for five minutes is in the healthiest
  * state a long turn has, and it was killed anyway, punctually, mid-work. The
- * bound that separates stuck from busy is silence, below. This one stays as a
+ * bound that separates stuck from busy is silence (DEFAULT_SILENCE_TIMEOUT_SECONDS,
+ * in providers/env.ts, where the addendum naming it reads it too). This one stays as a
  * ceiling and is now high enough to be one.
  */
 const DEFAULT_REQUEST_TIMEOUT_SECONDS = 86400;
-
-/** How long a turn may produce NOTHING before the CLI is presumed wedged. */
-const DEFAULT_SILENCE_TIMEOUT_SECONDS = 900;
 
 /**
  * Hard ceiling on how long to wait for the server to resolve a tool call.
@@ -3172,10 +3171,12 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       // — an addendum that describes a different configuration than the one
       // running is worse than none at all.
       const bridgeEnvResolution = resolveBridgeEnv(request.bridge_env, { acceptsInput });
+      // The addendum names the silence bound this turn actually gets.
+      const silenceTimeoutSeconds = this.serverConfig.silence_timeout ?? DEFAULT_SILENCE_TIMEOUT_SECONDS;
       const bridgePrompt = resolveBridgeAddendum(
         request.bridge_prompt,
         bridgeEnvResolution.values,
-        { acceptsInput },
+        { acceptsInput, silenceSeconds: silenceTimeoutSeconds },
       );
       if (bridgeEnvResolution.rejected.length > 0) {
         log.warn('Dropping env keys the bridge does not allow', {
@@ -3200,7 +3201,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
         workingDir,
         signal,
         requestTimeoutSeconds: this.serverConfig.request_timeout,
-        silenceTimeoutSeconds: this.serverConfig.silence_timeout ?? DEFAULT_SILENCE_TIMEOUT_SECONDS,
+        silenceTimeoutSeconds,
         cliSessionId,
         attachmentDir: saved.length > 0 ? attachmentDirFor(request_id) : null,
         bridgeEnv: bridgeEnvResolution.values,

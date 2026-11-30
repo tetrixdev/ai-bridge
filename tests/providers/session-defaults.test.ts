@@ -20,6 +20,7 @@ import {
   buildSpawnEnv,
   joinSystemPrompt,
   resolveBridgeAddendum,
+  DEFAULT_SILENCE_TIMEOUT_SECONDS,
   resolveBridgeEnv,
   validateBridgePrompt,
 } from '../../src/providers/env.js';
@@ -194,6 +195,72 @@ describe('a turn that keeps its input open (accepts_input)', () => {
     expect(flat).toContain('never start one that is meant to run indefinitely');
   });
 
+  it('explains why a quiet background command is stopped, and how to keep its output visible', () => {
+    const text = buildBridgeAddendum(resolveBridgeEnv(undefined, { acceptsInput: true }).values, { acceptsInput: true });
+    const flat = text.replace(/\s+/g, ' ');
+
+    expect(flat).toContain("Keep a background command's output visible");
+    expect(flat).toContain("The bridge sees only a command's output, never inside it");
+    expect(flat).toContain('let the tool capture the output rather than redirecting it with `> <file>`');
+    expect(flat).toContain('turn on progress or verbose output for long steps');
+    expect(flat).toContain('really does what you meant');
+  });
+
+  it('keeps the exit status when it suggests a log of its own: pipefail with every tee', () => {
+    const flat = buildBridgeAddendum(resolveBridgeEnv(undefined, { acceptsInput: true }).values, { acceptsInput: true })
+      .replace(/\s+/g, ' ');
+
+    expect(flat).toContain('`set -o pipefail; <command> 2>&1 | tee <file>`');
+    expect(flat).toContain("without `pipefail` the pipe reports tee's success, and a failing run looks passed");
+    // A bare `| tee` suggestion would mask a failing run's exit status.
+    expect(flat).not.toMatch(/`2>&1 \| tee/);
+  });
+
+  it('never advises moving long work to the foreground', () => {
+    const flat = buildBridgeAddendum(resolveBridgeEnv(undefined, { acceptsInput: true }).values, { acceptsInput: true })
+      .replace(/\s+/g, ' ');
+    expect(flat).not.toContain('in the foreground in shorter steps');
+  });
+
+  it('names the configured silence bound, 15 minutes by default', () => {
+    const values = resolveBridgeEnv(undefined, { acceptsInput: true }).values;
+    const flat = (n?: number) => buildBridgeAddendum(values, { acceptsInput: true, silenceSeconds: n }).replace(/\s+/g, ' ');
+
+    expect(flat()).toContain('one that writes nothing for 15 minutes looks hung');
+    expect(flat(DEFAULT_SILENCE_TIMEOUT_SECONDS)).toContain('writes nothing for 15 minutes looks hung');
+    expect(flat(300)).toContain('writes nothing for 5 minutes looks hung');
+    expect(flat(90)).toContain('writes nothing for 90 seconds looks hung');
+    expect(flat(7200)).toContain('writes nothing for 2 hours looks hung');
+    expect(resolveBridgeAddendum(undefined, values, { acceptsInput: true, silenceSeconds: 1800 }).text!.replace(/\s+/g, ' '))
+      .toContain('writes nothing for 30 minutes looks hung');
+  });
+
+  it('leaves the visible-output rule out when silence is not bounded', () => {
+    const text = buildBridgeAddendum(resolveBridgeEnv(undefined, { acceptsInput: true }).values, { acceptsInput: true, silenceSeconds: 0 });
+    expect(text).toContain('Background tasks are available in this turn');
+    expect(text).not.toContain('Keep a background command');
+  });
+
+  it('gives the rule to the main assistant of any other turn whose server turned background commands on', () => {
+    const on = buildBridgeAddendum(resolveBridgeEnv({ [BACKGROUND]: '0' }).values, { silenceSeconds: 600 });
+    expect(on).toContain('Background shell commands are available here');
+    expect(on.replace(/\s+/g, ' ')).toContain('writes nothing for 10 minutes looks hung, and the turn can be stopped, the command with it');
+    // The default for such a turn has background commands off, and no rule.
+    expect(buildBridgeAddendum(resolveBridgeEnv().values)).not.toContain('Keep a background command');
+  });
+
+  it('rounds a fractional bound', () => {
+    const values = resolveBridgeEnv(undefined, { acceptsInput: true }).values;
+    expect(buildBridgeAddendum(values, { acceptsInput: true, silenceSeconds: 900.4 }).replace(/\s+/g, ' '))
+      .toContain('writes nothing for 15 minutes looks hung');
+  });
+
+  it('leaves out the visible-output advice when background commands are disabled', () => {
+    const text = buildBridgeAddendum(resolveBridgeEnv({ [BACKGROUND]: '1' }, { acceptsInput: true }).values, { acceptsInput: true });
+    expect(text).toContain('Background shell commands are disabled');
+    expect(text).not.toContain('Keep a background command');
+  });
+
   it('still forbids detaching work from the turn, in every mode', () => {
     const modes: Array<[Record<string, string | null> | undefined, boolean]> = [
       [undefined, true], [undefined, false], [{ [BACKGROUND]: '0' }, false], [{ [BACKGROUND]: '1' }, true],
@@ -321,6 +388,25 @@ describe('the helper section (bridge_prompt for subagents)', () => {
     const on = buildHelperAddendum({ ...values, [BACKGROUND]: null });
     expect(on).toContain('Finish what you start in the background');
     expect(on).not.toContain('disabled here');
+  });
+
+  it('tells a helper to keep its background output visible, with the configured bound', () => {
+    const on = { ...values, [BACKGROUND]: null };
+    const flat = (n?: number) => buildHelperAddendum(on, { silenceSeconds: n }).replace(/\s+/g, ' ');
+
+    expect(flat()).toContain("Keep a background command's output visible");
+    expect(flat()).toContain('writes nothing for 15 minutes looks hung, and the turn can be stopped, your work with it');
+    expect(flat()).toContain('`set -o pipefail; <command> 2>&1 | tee <file>`');
+    expect(flat()).toContain('really does what you meant');
+    expect(flat()).not.toContain('in the foreground in shorter steps');
+    expect(flat(600)).toContain('writes nothing for 10 minutes looks hung');
+    expect(flat(0)).not.toContain('Keep a background command');
+    expect(resolveBridgeAddendum(undefined, on, { silenceSeconds: 1200 }).helperText!.replace(/\s+/g, ' '))
+      .toContain('writes nothing for 20 minutes looks hung');
+  });
+
+  it('leaves the visible-output rule out of a helper section without background commands', () => {
+    expect(buildHelperAddendum({ ...values, [BACKGROUND]: '1' })).not.toContain('Keep a background command');
   });
 
   it('rides every mode as the main section does, except replace', () => {
