@@ -31,3 +31,4 @@ history. Format: Engram documentation standard v1, section 3.
 | [0021](0021-secrets-a-server-wrote-are-not-marked.md) | Secrets a server wrote are treated like the ones the person added | accepted, in part superseded by 0023 | 2026-11-22 |
 | [0022](0022-readable-store-warns-prompt-injection-out-of-scope.md) | A store a turn could read is a startup warning; prompt injection is outside the threat model | accepted | 2026-11-22 |
 | [0023](0023-secrets-may-end-a-replace-states-its-end.md) | Machine secrets may end, the machine enforces it, and a replace always states its end | accepted | 2026-11-25 |
+| [0024](0024-agents-keep-background-output-visible.md) | Agents are told to keep background output visible, with the real silence bound and no foreground advice | accepted | 2026-11-30 |
