@@ -470,6 +470,15 @@ function buildInputTurnAddendum(values: Record<string, string | null>): string {
       "  output and a subagent that keeps working; a command that has gone quiet",
       "  does not. So never start one that is meant to run indefinitely, such as a",
       "  server or a file watcher.",
+      "- **Keep a background command's output visible.** The bridge cannot see",
+      "  inside a command, only its output. One that shows nothing for 15 minutes",
+      "  (by default) looks like a hung session, and the turn is stopped, the",
+      "  command with it. So pipe output with `2>&1 | tee <file>` rather than",
+      "  redirecting it with `> <file>`, turn on progress or verbose output for long",
+      "  steps (tests, builds, migrations), and check on a long silent step in the",
+      "  foreground in shorter steps. Check that a background command really does",
+      "  what you meant (the right process started, and it will end) rather than",
+      "  assuming it.",
     );
   } else {
     lines.push(

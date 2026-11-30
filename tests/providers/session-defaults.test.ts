@@ -194,6 +194,24 @@ describe('a turn that keeps its input open (accepts_input)', () => {
     expect(flat).toContain('never start one that is meant to run indefinitely');
   });
 
+  it('explains why a quiet background command is stopped, and how to keep its output visible', () => {
+    const text = buildBridgeAddendum(resolveBridgeEnv(undefined, { acceptsInput: true }).values, { acceptsInput: true });
+    const flat = text.replace(/\s+/g, ' ');
+
+    expect(flat).toContain('The bridge cannot see inside a command, only its output');
+    expect(flat).toContain('shows nothing for 15 minutes (by default) looks like a hung session');
+    expect(flat).toContain('`2>&1 | tee <file>` rather than redirecting it with `> <file>`');
+    expect(flat).toContain('progress or verbose output for long steps');
+    expect(flat).toContain('check on a long silent step in the foreground');
+    expect(flat).toContain('really does what you meant');
+  });
+
+  it('leaves out the visible-output advice when background commands are disabled', () => {
+    const text = buildBridgeAddendum(resolveBridgeEnv({ [BACKGROUND]: '1' }, { acceptsInput: true }).values, { acceptsInput: true });
+    expect(text).toContain('Background shell commands are disabled');
+    expect(text).not.toContain('Keep a background command');
+  });
+
   it('still forbids detaching work from the turn, in every mode', () => {
     const modes: Array<[Record<string, string | null> | undefined, boolean]> = [
       [undefined, true], [undefined, false], [{ [BACKGROUND]: '0' }, false], [{ [BACKGROUND]: '1' }, true],
