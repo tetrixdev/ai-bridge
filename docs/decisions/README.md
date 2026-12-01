@@ -32,3 +32,4 @@ history. Format: Engram documentation standard v1, section 3.
 | [0022](0022-readable-store-warns-prompt-injection-out-of-scope.md) | A store a turn could read is a startup warning; prompt injection is outside the threat model | accepted | 2026-11-22 |
 | [0023](0023-secrets-may-end-a-replace-states-its-end.md) | Machine secrets may end, the machine enforces it, and a replace always states its end | accepted | 2026-11-25 |
 | [0024](0024-agents-keep-background-output-visible.md) | Agents are told to keep background output visible, with the real silence bound and no foreground advice | accepted | 2026-11-30 |
+| [0025](0025-background-output-growth-reaches-the-server.md) | A background command's output growth is sent to the server as a throttled `task` `output` event | accepted | 2026-12-01 |
