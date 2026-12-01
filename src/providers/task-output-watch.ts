@@ -155,7 +155,10 @@ export function createTaskOutputWatch(opts: {
           });
         }
         opts.onGrowth();
-        if (opts.onReport !== undefined && now - entry.lastReportedAt >= reportEveryMs) {
+        // Half a poll of slack: `now` is read when stat answers, so a look that
+        // lands a few ms early would otherwise push the report a whole poll late
+        // (60 s becoming 90 s at the default bound).
+        if (opts.onReport !== undefined && now - entry.lastReportedAt >= reportEveryMs - intervalMs / 2) {
           entry.lastReportedAt = now;
           opts.onReport({ taskId, toolUseId: entry.toolUseId, bytes: st.size });
         }

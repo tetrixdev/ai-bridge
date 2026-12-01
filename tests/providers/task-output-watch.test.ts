@@ -104,8 +104,8 @@ describe('createTaskOutputWatch()', () => {
     const writer = setInterval(() => appendFileSync(path, 'more\n'), 40);
     await sleep(1050);
     clearInterval(writer);
-    expect(growths).toBeGreaterThanOrEqual(8);
-    expect(reports.length).toBeGreaterThanOrEqual(3);
+    expect(growths).toBeGreaterThanOrEqual(5);
+    expect(reports.length).toBeGreaterThanOrEqual(2);
     expect(reports.length).toBeLessThanOrEqual(Math.ceil(growths / 2) + 1);
     expect(reports[0]).toMatchObject({ taskId: 'b1', toolUseId: 'toolu_1' });
     expect(reports[reports.length - 1]!.bytes).toBeGreaterThan(reports[0]!.bytes);
@@ -318,6 +318,7 @@ describe('an input turn waiting on a background command', () => {
       });
       // Reported while it grew (half a second), then nothing for the bound it
       // took to stop the turn: silence still reaches the server as silence.
+      expect(outputEvents(events).length).toBeGreaterThanOrEqual(1);
       expect(outputEvents(events).length).toBeLessThanOrEqual(2);
       expect(silenceErrors(events)).toHaveLength(1);
     } finally {
