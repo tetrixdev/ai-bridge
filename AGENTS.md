@@ -111,6 +111,7 @@ Node 22 or newer (CI runs 22 and 24).
 - 0022 A secrets store a turn could read is a startup warning only; prompt injection is outside the bridge's threat model.
 - 0023 Machine secrets may end (expire or delete), enforced on the machine; a replace must state its end (`end_required`); `index.json` is version 2.
 - 0024 The addendum tells agents (main and helpers) to keep background output visible: real silence bound, `pipefail` with any `tee`, no foreground advice.
+- 0025 A background command's output growth is sent to the server as a `task` event, phase `output`, at most once a minute at the default bound.
 
 Full records and status: [docs/decisions/README.md](docs/decisions/README.md).
 Before changing what one covers, read it; if your change contradicts an

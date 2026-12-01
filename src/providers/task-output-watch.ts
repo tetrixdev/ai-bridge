@@ -27,6 +27,15 @@
  * written before that happened. Only a command running in the background gets
  * a reply naming an output file, so a foreground one is never watched.
  *
+ * Growth is also REPORTED, as a `task` event with phase `output`, at most once
+ * per `reportIntervalMs` per task. The bridge's own silence clock is not the
+ * only one: the server bounds a turn by the frames it receives, and a command
+ * that only grows its file sends it none. Fed to the bridge's clock alone, the
+ * turn was ended by the server instead (2026-12-01: ended as silent at ~17
+ * minutes while the bridge logged the command's output growing every five).
+ * Throttled because the server needs a sign of life, not a byte count: once a
+ * minute at the default bound is far inside any sane server bound.
+ *
  * The path is read from the CLI's own reply to the call ("Output is being
  * written to: …"), never built here: the `/tmp/claude-<uid>/…/tasks/` layout
  * is a Claude Code internal. If the reply ever stops saying it, nothing is
@@ -38,6 +47,8 @@ import { stat } from 'node:fs';
 /** How often to look at most, and at least. Scaled to the silence bound. */
 const MAX_INTERVAL_MS = 30_000;
 const MIN_INTERVAL_MS = 100;
+/** At most one report per task per this long, at most; shorter for a short bound. */
+const MAX_REPORT_INTERVAL_MS = 60_000;
 /** At most one info line per task per this long, so a long task cannot flood the log. */
 const LOG_EVERY_MS = 5 * 60_000;
 
@@ -50,8 +61,19 @@ interface Logger {
 
 interface Watched {
   path: string;
+  /** The call that started the task, for the report. */
+  toolUseId: string;
   lastSize: number;
   lastLoggedAt: number;
+  /** When growth was last reported; 0 = never, so the first growth is reported at once. */
+  lastReportedAt: number;
+}
+
+/** What a report of growth says: which task, and how large its output is now. */
+export interface TaskOutputGrowth {
+  taskId: string;
+  toolUseId: string;
+  bytes: number;
 }
 
 export interface TaskOutputWatch {
@@ -74,6 +96,15 @@ export function pollIntervalMs(silenceSeconds: number): number {
   return Math.min(MAX_INTERVAL_MS, Math.max(MIN_INTERVAL_MS, (silenceSeconds * 1000) / 4));
 }
 
+/**
+ * How often growth is reported at most: twice the poll interval, so a report
+ * follows the first growth after a quiet spell, never more than once a minute
+ * (the 900 s default).
+ */
+export function reportIntervalMs(silenceSeconds: number): number {
+  return Math.min(MAX_REPORT_INTERVAL_MS, pollIntervalMs(silenceSeconds) * 2);
+}
+
 /** The output path the CLI names in its reply to a backgrounded command, or null. */
 export function outputPathFrom(text: string): string | null {
   return OUTPUT_PATH.exec(text)?.[1] ?? null;
@@ -84,11 +115,14 @@ export function createTaskOutputWatch(opts: {
   silenceSeconds: number;
   /** Called when a watched file grew since the last look. */
   onGrowth: () => void;
+  /** Called on growth too, at most once per `reportIntervalMs` per task: to tell the server. */
+  onReport?: (growth: TaskOutputGrowth) => void;
   log: Logger;
   requestId: string;
 }): TaskOutputWatch {
   const enabled = Number.isFinite(opts.silenceSeconds) && opts.silenceSeconds > 0;
   const intervalMs = pollIntervalMs(opts.silenceSeconds);
+  const reportEveryMs = reportIntervalMs(opts.silenceSeconds);
   /** tool_use_id → task_id, for tasks whose reply (and so path) has not arrived yet. */
   const awaitingPath = new Map<string, string>();
   const watched = new Map<string, Watched>();
@@ -121,6 +155,13 @@ export function createTaskOutputWatch(opts: {
           });
         }
         opts.onGrowth();
+        // Half a poll of slack: `now` is read when stat answers, so a look that
+        // lands a few ms early would otherwise push the report a whole poll late
+        // (60 s becoming 90 s at the default bound).
+        if (opts.onReport !== undefined && now - entry.lastReportedAt >= reportEveryMs - intervalMs / 2) {
+          entry.lastReportedAt = now;
+          opts.onReport({ taskId, toolUseId: entry.toolUseId, bytes: st.size });
+        }
       });
     }
   };
@@ -146,7 +187,7 @@ export function createTaskOutputWatch(opts: {
 
         return;
       }
-      watched.set(taskId, { path, lastSize: 0, lastLoggedAt: 0 });
+      watched.set(taskId, { path, toolUseId, lastSize: 0, lastLoggedAt: 0, lastReportedAt: 0 });
       opts.log.debug('Watching background task output for activity', {
         requestId: opts.requestId, taskId, path, intervalMs,
       });

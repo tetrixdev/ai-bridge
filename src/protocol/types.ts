@@ -1626,7 +1626,7 @@ export interface ToolResultData {
  * A string rather than a number on purpose: a wrong string fails loudly at the
  * consumer, a wrong integer is silently a different valid phase.
  */
-export type TaskPhase = 'started' | 'progress' | 'updated' | 'finished' | 'heartbeat';
+export type TaskPhase = 'started' | 'progress' | 'updated' | 'finished' | 'heartbeat' | 'output';
 
 /** What a helper has spent so far, as the CLI counts it. */
 export interface TaskUsage {
@@ -1694,6 +1694,13 @@ export interface TaskData {
   last_tool_name?: string;
   /** Seconds the spawning call has been running, from the CLI's own clock. Heartbeat only. */
   elapsed_seconds?: number;
+  /**
+   * How large a background shell command's output file is now, in bytes.
+   * Output only: the bridge's own event, sent when that file grew, at most once
+   * a minute per task at the default silence bound, so a server's bound sees
+   * the turn alive while the CLI itself writes nothing.
+   */
+  output_bytes?: number;
   /** How it went: `completed`, `failed`, `stopped`, `killed`… Updated and finished only. */
   status?: string;
   /**

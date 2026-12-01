@@ -20,6 +20,8 @@ import {
   createTaskOutputWatch,
   outputPathFrom,
   pollIntervalMs,
+  reportIntervalMs,
+  type TaskOutputGrowth,
 } from '../../src/providers/task-output-watch.js';
 import { runInputTurn, of, type Step } from './support/input-turn.js';
 
@@ -62,6 +64,11 @@ describe('outputPathFrom() and pollIntervalMs()', () => {
     expect(pollIntervalMs(900)).toBe(30_000);
     expect(pollIntervalMs(1)).toBe(250);
   });
+
+  it('reports to the server once a minute at the 900 s default, twice the poll interval of a short bound', () => {
+    expect(reportIntervalMs(900)).toBe(60_000);
+    expect(reportIntervalMs(1)).toBe(500);
+  });
 });
 
 describe('createTaskOutputWatch()', () => {
@@ -80,6 +87,35 @@ describe('createTaskOutputWatch()', () => {
     appendFileSync(path, 'line 2\n');
     await sleep(350);
     expect(growths).toBe(2);
+    watch.stop();
+  });
+
+  it('reports growth at once, then at most once per report interval, naming the task and its call', async () => {
+    const path = join(scratch(), 'b1.output');
+    writeFileSync(path, '');
+    let growths = 0;
+    const reports: TaskOutputGrowth[] = [];
+    const watch = createTaskOutputWatch({
+      silenceSeconds: 0.4, onGrowth: () => { growths++; }, onReport: (g) => { reports.push(g); }, log: quietLog, requestId: 'r',
+    });
+    watch.started(startedFrame());
+    watch.toolResult('toolu_1', reply(path));
+    // Polls every 100 ms, reports at most every 200 ms.
+    const writer = setInterval(() => appendFileSync(path, 'more\n'), 40);
+    await sleep(1050);
+    clearInterval(writer);
+    expect(growths).toBeGreaterThanOrEqual(5);
+    expect(reports.length).toBeGreaterThanOrEqual(2);
+    expect(reports.length).toBeLessThanOrEqual(Math.ceil(growths / 2) + 1);
+    expect(reports[0]).toMatchObject({ taskId: 'b1', toolUseId: 'toolu_1' });
+    expect(reports[reports.length - 1]!.bytes).toBeGreaterThan(reports[0]!.bytes);
+    // Quiet: nothing more to report.
+    const before = reports.length;
+    await sleep(400);
+    expect(reports.length).toBeLessThanOrEqual(before + 1); // a last growth seen after the writer stopped
+    const settledCount = reports.length;
+    await sleep(400);
+    expect(reports.length).toBe(settledCount);
     watch.stop();
   });
 
@@ -232,6 +268,59 @@ describe('an input turn waiting on a background command', () => {
       });
       expect(silenceErrors(events)).toEqual([]);
       expect(of(events, 'done')).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  }, 15_000);
+
+  /** The `task` events that tell the server a background command's output grew. */
+  const outputEvents = (events: Awaited<ReturnType<typeof runInputTurn>>['events']) =>
+    of(events, 'task').filter((e) => (e.data as { phase: string }).phase === 'output');
+
+  it('tells the server while the command keeps writing output, so its own bound does not end the turn', async () => {
+    // The incident (2026-12-01): the bridge counted the growth for its own
+    // silence clock but sent nothing, so the server, which bounds a turn by the
+    // frames it receives, ended it as silent at ~17 minutes while the command
+    // was still printing. Growth has to reach the server as a frame.
+    const path = join(scratch(), 'b1.output');
+    const stop = grow(path, 10_000);
+    try {
+      const { events } = await runInputTurn({
+        steps: script(reply(path), 3000),
+        message: 'release it',
+        silenceTimeoutSeconds: SILENCE_S,
+      });
+      const outputs = outputEvents(events);
+      // A 1 s bound polls every 250 ms and reports at most every 500 ms: about
+      // six in the 3 s of quiet, never one per poll.
+      expect(outputs.length).toBeGreaterThanOrEqual(3);
+      expect(outputs.length).toBeLessThanOrEqual(8);
+      expect(outputs[0]!.data).toMatchObject({
+        phase: 'output', task_id: 'b1', tool_use_id: 'toolu_1', task_type: 'local_bash',
+      });
+      expect((outputs[0]!.data as { output_bytes: number }).output_bytes).toBeGreaterThan(0);
+      // Before the turn's end, like every task event.
+      const doneAt = events.findIndex((e) => e.event === 'done');
+      expect(events.indexOf(outputs[outputs.length - 1]!)).toBeLessThan(doneAt);
+    } finally {
+      stop();
+    }
+  }, 15_000);
+
+  it('tells the server nothing once the command stops writing', async () => {
+    const path = join(scratch(), 'b1.output');
+    const stop = grow(path, 500);
+    try {
+      const { events } = await runInputTurn({
+        steps: script(reply(path), 5000),
+        message: 'release it',
+        silenceTimeoutSeconds: SILENCE_S,
+      });
+      // Reported while it grew (half a second), then nothing for the bound it
+      // took to stop the turn: silence still reaches the server as silence.
+      expect(outputEvents(events).length).toBeGreaterThanOrEqual(1);
+      expect(outputEvents(events).length).toBeLessThanOrEqual(2);
+      expect(silenceErrors(events)).toHaveLength(1);
     } finally {
       stop();
     }

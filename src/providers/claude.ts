@@ -477,11 +477,19 @@ export class ClaudeAdapter extends ProviderAdapter {
       /**
        * A background shell task writes nothing to the stream while it runs, so
        * its output file growing is what counts as activity for the silence
-       * clock. See task-output-watch.ts.
+       * clock, and what is reported to the server (throttled) so its own bound
+       * sees the turn alive too. See task-output-watch.ts.
        */
       const taskOutput = createTaskOutputWatch({
         silenceSeconds: context.silenceTimeoutSeconds,
         onGrowth: () => { timeouts?.notice(); },
+        onReport: ({ taskId, toolUseId, bytes }) => {
+          if (settled) return;
+          emitWholeMessage({
+            event: 'task',
+            data: { phase: 'output', task_id: taskId, tool_use_id: toolUseId, task_type: 'local_bash', output_bytes: bytes },
+          });
+        },
         log,
         requestId,
       });
