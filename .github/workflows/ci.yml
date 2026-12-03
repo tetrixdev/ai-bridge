@@ -1,6 +1,6 @@
 name: CI
 
-# Read-only by default; the publish job only needs NPM_TOKEN.
+# Read-only by default; the publish job adds id-token: write (npm trusted publishing).
 permissions: read-all
 
 on:
@@ -85,10 +85,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: [test, typecheck, names]
     if: github.event_name == 'release' && github.event.action == 'published'
-    # id-token is what makes provenance possible: npm asks GitHub to vouch,
-    # over OIDC, that this tarball was built by this workflow from this commit.
-    # Read-all at the top of the file would otherwise deny it, and the failure
-    # is a publish that quietly lacks an attestation rather than an error.
+    # id-token is how this job signs in to npm and what makes provenance
+    # possible: npm asks GitHub to vouch, over OIDC, that this tarball was
+    # built by this workflow from this commit. There is no npm token (trusted
+    # publishing, decision 0026); without id-token the publish is refused.
     permissions:
       contents: read
       id-token: write
@@ -100,8 +100,14 @@ jobs:
         uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4
         with:
           node-version: 22
-          cache: npm
+          # No dependency cache in a release build: a poisoned cache would end
+          # up in a signed tarball (npm and setup-node both advise this).
           registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      # Pinned to major 11: npm 12 changes install-script defaults.
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@11
 
       - name: Install dependencies
         run: npm ci
@@ -136,5 +142,3 @@ jobs:
       # can offer, and it is the reason the bridge is one.
       - name: Publish
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
