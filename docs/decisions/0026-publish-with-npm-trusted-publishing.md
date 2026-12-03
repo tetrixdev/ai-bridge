@@ -21,8 +21,9 @@ repository's settings.
 repository `tetrixdev/ai-bridge`, workflow `ci.yml`, no environment, allowed
 to `npm publish` (set up by the package owner on 2026-12-03). The publish job
 signs in over OIDC (`id-token: write`, already there for provenance) with
-npm 11 (trusted publishing needs 11.5.1 or later; Node 22 ships npm 10), and
-no `NODE_AUTH_TOKEN` is set. The release flow itself is unchanged (decision
+npm 11 (trusted publishing needs npm 11.5.1 or later and Node 22.14.0 or
+later; Node 22 ships npm 10, and `node-version: 22` takes the newest 22.x),
+no `NODE_AUTH_TOKEN` is set, and the publish job uses no dependency cache. The release flow itself is unchanged (decision
 0001): publishing a GitHub release `vX.Y.Z` on main publishes that version.
 
 ## Consequences
@@ -32,6 +33,9 @@ no `NODE_AUTH_TOKEN` is set. The release flow itself is unchanged (decision
   moving the repository breaks publishing until the trusted publisher on
   npmjs.com is changed to match.
 - npm marks a new trusted publisher "pending validation" until the first
-  publish through it; the first release after this change validates it.
-- npm is pinned to major 11 in the publish job, because npm 12 turns off
-  install scripts by default; moving to 12 is its own change.
+  publish through it, and drops it if nothing is published within 2 days
+  (for this one: before 2026-12-05 21:31 UTC); the first release after this
+  change validates it.
+- npm is pinned to major 11 in the publish job, because npm 12 blocks
+  dependency install scripts unless they are allowed (`npm approve-scripts`);
+  moving to 12 is its own change.

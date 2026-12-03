@@ -100,7 +100,8 @@ jobs:
         uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4
         with:
           node-version: 22
-          cache: npm
+          # No dependency cache in a release build: a poisoned cache would end
+          # up in a signed tarball (npm and setup-node both advise this).
           registry-url: https://registry.npmjs.org
 
       # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
