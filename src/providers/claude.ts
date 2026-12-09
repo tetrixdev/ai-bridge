@@ -75,6 +75,7 @@ import { prepareClaudeSubagentPrompt } from './subagent-prompt.js';
 import { prepareClaudeSystemPrompt } from './claude-system-prompt.js';
 import { resolveClaudeEffort } from './claude-effort.js';
 import { claudeThinkingDisplayArgs } from './claude-thinking-display.js';
+import { createContextTracker } from './claude-autocompact.js';
 
 /**
  * How long a turn with its input open waits for the CLI to start the turn it
@@ -460,6 +461,12 @@ export class ClaudeAdapter extends ProviderAdapter {
        * stdin — and `done` is built from all of them. See combineResults().
        */
       const results: Array<Record<string, unknown>> = [];
+      /**
+       * How full the conversation is: the main assistant's last request, and
+       * any compaction this turn. Reported on `done` as `context` and
+       * `compactions` (see claude-autocompact.ts).
+       */
+      const contextTrack = createContextTracker();
       /** Input-open turns only: what `main_state` last said. */
       let mainState: 'working' | 'idle' | null = null;
       /** Tasks started in this turn that have not ended, any task_type. */
@@ -610,6 +617,11 @@ export class ClaudeAdapter extends ProviderAdapter {
       // The active long-lived token, read from its file now, so a switch
       // (`ai-bridge claude-token use`) reaches the next run without a restart.
       applyClaudeToken(env);
+      /** `done`'s data: what the CLI reported, plus the turn's context figures. */
+      const doneData = (result: Record<string, unknown>): Record<string, unknown> => ({
+        ...doneDataFrom(result, model, providerVersion),
+        ...contextTrack.doneFields(result, model, { env, workingDir: context.workingDir }),
+      });
 
       // An input-open turn hands over its opening message as the first NDJSON
       // frame and keeps stdin open; every other turn writes the bare prompt
@@ -1044,7 +1056,7 @@ export class ClaudeAdapter extends ProviderAdapter {
             data: { code: resumeAwareErrorCode(context.cliSessionId, errText), message: errText },
           });
         }
-        onEvent({ event: 'done', data: doneDataFrom(combined, model, providerVersion) });
+        onEvent({ event: 'done', data: doneData(combined) });
       };
 
       const finalizer = createFinalizer({
@@ -1085,7 +1097,7 @@ export class ClaudeAdapter extends ProviderAdapter {
         // A stopped or crashed input turn still says what it spent: its
         // results arrived long before the process ended.
         doneDataOnStop: acceptsInput
-          ? () => (results.length > 0 ? doneDataFrom(combineResults(results), model, providerVersion) : {})
+          ? () => (results.length > 0 ? doneData(combineResults(results)) : {})
           : undefined,
         settleFromExit: acceptsInput
           ? (exitCode) => {
@@ -1127,7 +1139,7 @@ export class ClaudeAdapter extends ProviderAdapter {
               data: { code: resumeAwareErrorCode(context.cliSessionId, errText), message: errText },
             });
           }
-          onEvent({ event: 'done', data: doneDataFrom(heldResult, model, providerVersion) });
+          onEvent({ event: 'done', data: doneData(heldResult) });
 
           return true;
         },
@@ -1148,6 +1160,11 @@ export class ClaudeAdapter extends ProviderAdapter {
         }
 
         const type = parsed['type'] as string;
+
+        // Read for the context figures on `done`. A compaction boundary is
+        // nothing else (not a task frame), so it ends here; an assistant frame
+        // goes on to be forwarded as always.
+        if (!settled && contextTrack.noteFrame(parsed)) return;
 
         if (type === 'system' && (parsed as Record<string, unknown>)['subtype'] === 'init') {
           // Extract session ID from init event
@@ -1653,13 +1670,13 @@ export class ClaudeAdapter extends ProviderAdapter {
             // investigating was the cost that got thrown away. Stopping `done`'s
             // fields being written into the ERROR frame was right; leaving the
             // accompanying `done` empty was not.
-            onEvent({ event: 'done', data: doneDataFrom(parsed, model, providerVersion) });
+            onEvent({ event: 'done', data: doneData(parsed) });
             settled = true;
             return;
           }
 
           settleBlocks();
-          onEvent({ event: 'done', data: doneDataFrom(parsed, model, providerVersion) });
+          onEvent({ event: 'done', data: doneData(parsed) });
           settled = true;
           return;
         }

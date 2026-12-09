@@ -2155,6 +2155,34 @@ Everything beside `usage` is likewise provider-reported and optional. **Absent m
 | `pending_inputs` | Turn with its input open only, and only when non-empty: accepted `turn_input` messages the assistant never read because the turn ended first (a timeout, a crash). A turn that ends normally has none, by the ending rule. |
 | `subagent_stats` | What the turn spent on helpers, in the CLI's own shape: `spawned`, `completed`, `failed`, `started_in_background`, `max_depth`, `by_type{}`, `killed{}`, `refused{}` and so on. Passed through unchanged. Tokens per helper come from the [`task`](#task) events. |
 
+##### Additive fields: `context` and `compactions` (Claude)
+
+How full the conversation is at the end of the turn, and whether it was compacted during it. Both are optional and additive: an older bridge sends neither, and a consumer that does not know them ignores them.
+
+```json
+"context": {
+  "tokens": 312400,
+  "model_window": 1000000,
+  "auto_compact_window": 400000,
+  "auto_compact_source": "auto",
+  "threshold": 367000
+},
+"compactions": [
+  { "trigger": "auto", "pre_tokens": 368200, "post_tokens": 41800 }
+]
+```
+
+| Field | What it is |
+|---|---|
+| `context.tokens` | What the conversation weighs now: `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` of the **last** request the main assistant made this turn (helpers' requests do not count). Not the turn's `usage`, which sums every request and is the cost, not the size. When a compaction came after that request, this is the compaction's `post_tokens`. `null` when the turn made no request and compacted nothing. |
+| `context.model_window` | The model's whole context window, as the CLI reports it (`modelUsage[model].contextWindow`). `null` when it did not say. |
+| `context.auto_compact_window` | The window the CLI compacts against, resolved from the machine's own settings each turn. `null` when automatic compaction is off, or cannot be worked out. |
+| `context.auto_compact_source` | Where that window came from: `env` (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`), `setting` (a settings file: managed, the working folder's `.claude/settings.local.json` and `.claude/settings.json`, then the user's `settings.json`, highest first; at each level `modelSettings.<model>.autoCompactWindow` before `autoCompactWindow`), `auto` (the CLI's default: 400,000 for a model with a 1,000,000 window, else the model window), or `off` (`autoCompactEnabled: false`, or `DISABLE_AUTO_COMPACT` / `DISABLE_COMPACT` set). |
+| `context.threshold` | The token count where automatic compaction starts: the window minus what the CLI keeps free for the answer (`min(maxOutputTokens, 20000)`) and for the summary (13,000), so 33,000 for most models (400K compacts at 367K). Lower when `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is set, as the CLI does. `null` when off. |
+| `compactions` | Every compaction of the main conversation this turn, in order: `trigger` (`manual` for `/compact`, `auto` otherwise), `pre_tokens`, `post_tokens`. Absent when there was none. A turn whose prompt is `/compact` has one `manual` entry, `usage` all zero and `context.tokens` equal to its `post_tokens`. |
+
+The window and threshold are the bridge's reading of the CLI's rules, not something the CLI reports; they follow the CLI version these were read from and may drift from a later one.
+
 `cli_session_id` is the CLI session this turn ran under — the id created on a fresh start, or the id resumed. The server persists it on the conversation so the next turn can resume. Absent/`null` when no session id was produced.
 
 #### `error`
@@ -3107,6 +3135,8 @@ The protocol version is exchanged during handshake (`hello.version`). The server
 **A rate-limited usage answer does not bump the version.** The `rate_limited` reason and `retry_at` on `usage_result` are additive: a server that does not know the reason reads it as `failed`, as it would any reason it has not met.
 
 **Helper activity does not bump the version either.** `parent_tool_use_id` on `block_start` and `tool_result`, the `task` stream event and `done.subagent_stats` are additive: absent means what it always meant, and a consumer ignores an event it does not know.
+
+**The context figures do not bump the version.** `done.context` and `done.compactions` are additive: absent means the bridge did not say, and a consumer ignores fields it does not know.
 
 **Reporting a background command's output does not bump the version.** The `output` phase of the `task` event and its `output_bytes` are additive: a consumer that does not know the phase leaves the task as it was, and a server that ends silent turns by received frames simply has its clock reset by them, as by any stream event.
 
