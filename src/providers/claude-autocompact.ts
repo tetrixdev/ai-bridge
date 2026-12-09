@@ -225,7 +225,7 @@ export interface Compaction {
 
 export interface ContextFields {
   context?: {
-    tokens: number | null;
+    tokens: number;
     model_window: number | null;
     auto_compact_window: number | null;
     auto_compact_source: AutoCompactSource;
@@ -268,7 +268,7 @@ function modelUsageOf(result: Record<string, unknown>, model: string | null): Re
  * The figure is the LAST main-assistant request's input side (fresh input +
  * cache writes + cache reads): that is what the conversation weighs now. The
  * `result` sums every request of the turn, which is the cost, not the size.
- * A compaction after that request replaces it with what the compaction left.
+ * A compaction after that request leaves no figure until the next request.
  */
 export function createContextTracker() {
   let tokens: number | null = null;
@@ -294,13 +294,17 @@ export function createContextTracker() {
       if (type === 'system' && frame['subtype'] === 'compact_boundary') {
         if (!isMain(frame)) return true;
         const meta = (frame['compact_metadata'] ?? {}) as Record<string, unknown>;
-        const post = num(meta['post_tokens']);
         compactions.push({
           trigger: meta['trigger'] === 'manual' ? 'manual' : 'auto',
           pre_tokens: num(meta['pre_tokens']),
-          post_tokens: post,
+          post_tokens: num(meta['post_tokens']),
         });
-        if (post !== null) tokens = post;
+        // `post_tokens` is only the compacted conversation part: the fixed
+        // part (system prompt, tools, instruction files) is not in it, so it
+        // understates the context many times over (measured: post 8,115, next
+        // request 135,671). The figure from before the compaction is stale
+        // too. No figure until the next request.
+        tokens = null;
 
         return true;
       }
@@ -314,7 +318,9 @@ export function createContextTracker() {
         const usage = modelUsageOf(result, model);
         const modelWindow = num(usage?.['contextWindow']);
         const fields: ContextFields = {};
-        if (tokens !== null || modelWindow !== null) {
+        // No request since the last compaction (or none at all): no figure,
+        // so no `context`. A consumer keeps its last reading.
+        if (tokens !== null) {
           const auto = resolveAutoCompact({ ...settings, model, modelWindow, maxOutputTokens: num(usage?.['maxOutputTokens']) });
           fields.context = {
             tokens,

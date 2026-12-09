@@ -148,12 +148,12 @@ describe('done.context', () => {
 });
 
 describe('done.compactions', () => {
-  it('a /compact-only turn: tokens are what the compaction left, one manual entry', async () => {
+  it('a /compact-only turn: one manual entry, and no context (post_tokens leaves out the fixed part)', async () => {
     const events = await replay({ lines: [init, boundary('manual', 26_541, 7_874), result(zero)] });
     const data = doneOf(events);
 
     expect(data['compactions']).toEqual([{ trigger: 'manual', pre_tokens: 26_541, post_tokens: 7_874 }]);
-    expect((data['context'] as Record<string, unknown>)['tokens']).toBe(7_874);
+    expect(data).not.toHaveProperty('context');
     // The boundary is no task and reaches the server as nothing else.
     expect(events.filter((e) => e.event === 'task')).toHaveLength(0);
   });
@@ -164,16 +164,16 @@ describe('done.compactions', () => {
         init,
         assistant('m1', { input_tokens: 2, cache_creation_input_tokens: 1_000, cache_read_input_tokens: 368_000 }),
         boundary('auto', 369_002, 41_800),
-        assistant('m2', { input_tokens: 3, cache_creation_input_tokens: 41_800, cache_read_input_tokens: 0 }),
+        assistant('m2', { input_tokens: 3, cache_creation_input_tokens: 41_800, cache_read_input_tokens: 20_000 }),
         result(zero),
       ],
     }));
 
     expect(data['compactions']).toEqual([{ trigger: 'auto', pre_tokens: 369_002, post_tokens: 41_800 }]);
-    expect((data['context'] as Record<string, unknown>)['tokens']).toBe(41_803);
+    expect((data['context'] as Record<string, unknown>)['tokens']).toBe(61_803);
   });
 
-  it('a compaction after the last request: tokens are its post_tokens', async () => {
+  it('a compaction after the last request: no context, never post_tokens or the stale figure', async () => {
     const data = doneOf(await replay({
       lines: [
         init,
@@ -182,7 +182,8 @@ describe('done.compactions', () => {
         result(zero),
       ],
     }));
-    expect((data['context'] as Record<string, unknown>)['tokens']).toBe(41_800);
+    expect(data).not.toHaveProperty('context');
+    expect(data['compactions']).toEqual([{ trigger: 'auto', pre_tokens: 369_002, post_tokens: 41_800 }]);
   });
 
   it('a helper\'s own compaction is not the conversation\'s', async () => {
