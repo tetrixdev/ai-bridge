@@ -1255,7 +1255,13 @@ export class Bridge extends EventEmitter<BridgeEvents> {
         this.send(
           answer.ok
             ? { type: 'usage_result', id: message.id, ok: true, limits: answer.limits }
-            : { type: 'usage_result', id: message.id, ok: false, reason: answer.reason },
+            : {
+                type: 'usage_result',
+                id: message.id,
+                ok: false,
+                reason: answer.reason,
+                ...(answer.reason === 'rate_limited' ? { retry_at: answer.retry_at } : {}),
+              },
         );
       },
       (err: unknown) => {

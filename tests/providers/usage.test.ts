@@ -252,3 +252,193 @@ describe('readClaudeUsage', () => {
     await expect(readClaudeUsage()).resolves.toEqual({ ok: false, reason: 'failed' });
   });
 });
+
+describe('readClaudeUsage when the vendor rate-limits', () => {
+  const HOME = process.env['HOME'];
+
+  /** A fresh home signed in with a dummy credential, so every test has its own state file. */
+  async function signedInHome(): Promise<string> {
+    const { mkdtempSync, writeFileSync, mkdirSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const home = mkdtempSync(join(tmpdir(), 'usage-home-'));
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'test-token-rl' } }));
+    process.env['HOME'] = home;
+    return home;
+  }
+
+  /** The vendor, counting its calls. */
+  function vendor(status: number, body: unknown = {}, headers: Record<string, string> = {}) {
+    const fn = vi.fn(async () => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(headers),
+      json: async () => body,
+    }));
+    vi.stubGlobal('fetch', fn);
+    return fn;
+  }
+
+  afterEach(() => {
+    if (HOME === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = HOME;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('says rate_limited with the moment it may ask again, from Retry-After in seconds', async () => {
+    await signedInHome();
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:39:00Z') });
+    vendor(429, { type: 'error', error: { type: 'rate_limit_error' } }, { 'retry-after': '3600' });
+
+    await expect(readClaudeUsage()).resolves.toEqual({
+      ok: false, reason: 'rate_limited', retry_at: '2026-12-10T21:39:00.000Z',
+    });
+  });
+
+  it('does not call the vendor again before then, in this process or any other, and asks after', async () => {
+    const home = await signedInHome();
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:39:00Z') });
+    vendor(429, {}, { 'retry-after': '304' });
+    await readClaudeUsage();
+
+    // The lockout is on disk, next to nothing secret, so another bridge reads it too.
+    const { readFileSync, statSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const file = join(home, '.ai-bridge', 'usage-state.json');
+    const text = readFileSync(file, 'utf-8');
+    expect(text).not.toContain('test-token-rl');
+    expect(statSync(file).mode & 0o077).toBe(0);
+
+    const second = vendor(200, { limits: [{ kind: 'session', percent: 5 }] });
+    vi.setSystemTime(new Date('2026-12-10T20:43:00Z'));
+    await expect(readClaudeUsage()).resolves.toEqual({
+      ok: false, reason: 'rate_limited', retry_at: '2026-12-10T20:44:04.000Z',
+    });
+    expect(second).not.toHaveBeenCalled();
+
+    vi.setSystemTime(new Date('2026-12-10T20:44:05Z'));
+    await expect(readClaudeUsage()).resolves.toMatchObject({ ok: true });
+    expect(second).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads Retry-After as an HTTP date, and waits five minutes when there is none', async () => {
+    await signedInHome();
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:00:00Z') });
+    vendor(429, {}, { 'retry-after': 'Thu, 10 Dec 2026 20:30:00 GMT' });
+    await expect(readClaudeUsage()).resolves.toMatchObject({ retry_at: '2026-12-10T20:30:00.000Z' });
+
+    await signedInHome();
+    vendor(429);
+    await expect(readClaudeUsage()).resolves.toMatchObject({ retry_at: '2026-12-10T20:05:00.000Z' });
+  });
+
+  it('shares a successful answer for a few minutes, so several bridges on one sign-in make one call', async () => {
+    await signedInHome();
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:00:00Z') });
+    const fn = vendor(200, { limits: [{ kind: 'session', percent: 40 }] });
+
+    const first = await readClaudeUsage();
+    vi.setSystemTime(new Date('2026-12-10T20:04:00Z'));
+    const second = await readClaudeUsage();
+    expect(second).toEqual(first);
+    expect(fn).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(new Date('2026-12-10T20:06:00Z'));
+    await readClaudeUsage();
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads junk or a past Retry-After as the default or the floor, never as no wait', async () => {
+    await signedInHome();
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:00:00Z') });
+    vendor(429, {}, { 'retry-after': '1.5' });
+    await expect(readClaudeUsage()).resolves.toMatchObject({ retry_at: '2026-12-10T20:05:00.000Z' });
+
+    await signedInHome();
+    vendor(429, {}, { 'retry-after': 'Thu, 10 Dec 2026 19:00:00 GMT' });
+    await expect(readClaudeUsage()).resolves.toMatchObject({ retry_at: '2026-12-10T20:01:00.000Z' });
+  });
+
+  it('simultaneous requests in one process make one call', async () => {
+    await signedInHome();
+    const fn = vendor(200, { limits: [{ kind: 'session', percent: 9 }] });
+    const answers = await Promise.all([readClaudeUsage(), readClaudeUsage(), readClaudeUsage()]);
+    expect(answers.every((a) => a.ok)).toBe(true);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('never gives a new CLI sign-in the previous one\'s figures, and keeps accounts\' lockouts apart', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const home = await signedInHome();
+    const creds = join(home, '.claude', '.credentials.json');
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:00:00Z') });
+
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-a', accountUuid: 'acct-a' } }));
+    vendor(429, {}, { 'retry-after': '600' });
+    await readClaudeUsage();
+
+    // Another account signed in with `claude /login`: its own key, so asked.
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-b', accountUuid: 'acct-b' } }));
+    const fn = vendor(200, { limits: [{ kind: 'session', percent: 70 }] });
+    await expect(readClaudeUsage()).resolves.toMatchObject({ ok: true, limits: [{ percent: 70 }] });
+
+    // Account a again, with a rotated token: still inside its lockout.
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-a2', accountUuid: 'acct-a' } }));
+    await expect(readClaudeUsage()).resolves.toMatchObject({ reason: 'rate_limited' });
+    expect(fn).toHaveBeenCalledTimes(1);
+
+    // Without an account id, a rotated token under the same key is asked, not served b's figures.
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-c' } }));
+    const fn2 = vendor(200, { limits: [{ kind: 'session', percent: 1 }] });
+    await readClaudeUsage();
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-d' } }));
+    await expect(readClaudeUsage()).resolves.toMatchObject({ ok: true });
+    expect(fn2).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a long-lived token apart from the CLI sign-in', async () => {
+    await signedInHome();
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:00:00Z') });
+    vendor(429, {}, { 'retry-after': '600' });
+    await readClaudeUsage();
+
+    process.env['CLAUDE_CODE_OAUTH_TOKEN'] = 'a-long-lived-test-token';
+    try {
+      const fn = vendor(200, { limits: [{ kind: 'session', percent: 7 }] });
+      await expect(readClaudeUsage()).resolves.toMatchObject({ ok: true });
+      expect(fn).toHaveBeenCalledTimes(1);
+    } finally {
+      delete process.env['CLAUDE_CODE_OAUTH_TOKEN'];
+    }
+  });
+});
+
+describe('usage_request wiring when rate-limited', () => {
+  const HOME = process.env['HOME'];
+  afterEach(() => {
+    if (HOME === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = HOME;
+    vi.unstubAllGlobals();
+  });
+
+  it('carries retry_at on the frame', async () => {
+    const { mkdtempSync, writeFileSync, mkdirSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const home = mkdtempSync(join(tmpdir(), 'usage-home-'));
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(join(home, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'x' } }));
+    process.env['HOME'] = home;
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 429, headers: new Headers({ 'retry-after': '60' }), json: async () => ({}) })));
+
+    const h = harness();
+    h.deliver('req-rl', 'claude');
+    const answer = await h.answer();
+    expect(answer).toMatchObject({ id: 'req-rl', ok: false, reason: 'rate_limited' });
+    expect(Date.parse(answer.retry_at ?? '')).toBeGreaterThan(Date.now());
+  });
+});
