@@ -970,6 +970,14 @@ know the frame, and the server would have to wait out a timeout to find out whic
 - **`unsupported`** — this CLI has no notion of a subscription allowance.
 - **`no_credential`** — it has one, but nobody is signed in, or the sign-in has expired.
 - **`failed`** — it tried and could not.
+- **`rate_limited`** — the vendor refused with 429. **`retry_at`** (ISO 8601) is when it may
+  be asked again (its `Retry-After`; five minutes when it gave none). Until then the bridge
+  does not call the vendor for that credential and answers `rate_limited` again. A consumer
+  that does not know the reason treats it like `failed`.
+
+```json
+{ "type": "usage_result", "id": "usage-7f3c1a", "ok": false, "reason": "rate_limited", "retry_at": "2026-12-10T21:39:00.000Z" }
+```
 
 **Money is deliberately absent.** The vendor's answer may also carry spend and credit
 balances; they are dropped here rather than forwarded, so an allowance figure cannot be
@@ -978,6 +986,14 @@ mistaken for a bill by anything downstream.
 **Claude.** `readClaudeUsage()` reads `~/.claude/.credentials.json` and calls
 `GET https://api.anthropic.com/api/oauth/usage`. The token is re-read on every request
 because the CLI refreshes it in place. Other CLIs answer `unsupported`.
+
+**One call per sign-in, machine-wide.** Several bridges and the CLI itself often share one
+sign-in, and the vendor rate-limits the endpoint per sign-in. So every bridge process on the
+machine shares `~/.ai-bridge/usage-state.json` (0600): per sign-in (`cli`, or `cli:<profile>`
+after `claude-login use`, for the CLI's own sign-in; `token:<first 16 hex of its SHA-256>` for a
+long-lived token) the last successful answer, served for five minutes and only to the same
+token, and the `retry_at` of a 429, honoured until it passes. It holds figures, times and
+16-hex fingerprints only, never a token.
 
 ---
 
@@ -3078,6 +3094,8 @@ The protocol version is exchanged during handshake (`hello.version`). The server
 
 - `0.x` — Pre-release, breaking changes allowed between minor versions
 - `1.x` — Stable, semantic versioning applies
+
+**A rate-limited usage answer does not bump the version.** The `rate_limited` reason and `retry_at` on `usage_result` are additive: a server that does not know the reason reads it as `failed`, as it would any reason it has not met.
 
 **Helper activity does not bump the version either.** `parent_tool_use_id` on `block_start` and `tool_result`, the `task` stream event and `done.subagent_stats` are additive: absent means what it always meant, and a consumer ignores an event it does not know.
 

@@ -115,6 +115,11 @@ function recordedActive(paths: ClaudeLoginPaths): string | null {
   return NAME.test(raw) && existsSync(profilePath(paths, raw)) ? raw : null;
 }
 
+/** The saved profile the CLI is signed in as now, or null when none is recorded. Never a token. */
+export function activeClaudeLogin(home?: string): string | null {
+  return recordedActive(claudeLoginPaths(home));
+}
+
 /** The current credentials file, refusing one that is not a Claude sign-in. */
 function readCurrent(paths: ClaudeLoginPaths): { text: string; id: Identity } | null {
   const text = readIfThere(paths.credentials);

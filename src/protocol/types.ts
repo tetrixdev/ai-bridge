@@ -612,8 +612,10 @@ export interface UsageResultMessage {
   ok: boolean;
   /** Present when ok. Allowance windows, already labelled, in the order the CLI reports. */
   limits?: UsageLimitFrame[];
-  /** Present when not ok: `unsupported`, `no_credential` or `failed`. */
+  /** Present when not ok: `unsupported`, `no_credential`, `failed` or `rate_limited`. */
   reason?: string;
+  /** With `rate_limited`: ISO 8601 instant the vendor may be asked again. */
+  retry_at?: string;
 }
 
 /** One allowance window. `label` is composed bridge-side; a consumer renders it as given. */
