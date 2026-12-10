@@ -971,7 +971,8 @@ know the frame, and the server would have to wait out a timeout to find out whic
 - **`no_credential`** — it has one, but nobody is signed in, or the sign-in has expired.
 - **`failed`** — it tried and could not.
 - **`rate_limited`** — the vendor refused with 429. **`retry_at`** (ISO 8601) is when it may
-  be asked again (its `Retry-After`; five minutes when it gave none). Until then the bridge
+  be asked again (its `Retry-After`, in seconds or as an HTTP date; five minutes when it gave
+  none or one that does not read; at least a minute, at most a day). Until then the bridge
   does not call the vendor for that credential and answers `rate_limited` again. A consumer
   that does not know the reason treats it like `failed`.
 
@@ -989,11 +990,12 @@ because the CLI refreshes it in place. Other CLIs answer `unsupported`.
 
 **One call per sign-in, machine-wide.** Several bridges and the CLI itself often share one
 sign-in, and the vendor rate-limits the endpoint per sign-in. So every bridge process on the
-machine shares `~/.ai-bridge/usage-state.json` (0600): per sign-in (`cli`, or `cli:<profile>`
-after `claude-login use`, for the CLI's own sign-in; `token:<first 16 hex of its SHA-256>` for a
+machine shares `~/.ai-bridge/usage-state.json` (0600): per sign-in (for the CLI's own sign-in
+`cli:acct:<fingerprint of its account id>` when the credentials carry one, else `cli:<profile>`
+after `claude-login use`, else `cli`; `token:<first 16 hex of its SHA-256>` for a
 long-lived token) the last successful answer, served for five minutes and only to the same
 token, and the `retry_at` of a 429, honoured until it passes. It holds figures, times and
-16-hex fingerprints only, never a token.
+16-hex fingerprints only, never a token. Simultaneous requests in one process share one call.
 
 ---
 

@@ -351,6 +351,55 @@ describe('readClaudeUsage when the vendor rate-limits', () => {
     expect(fn).toHaveBeenCalledTimes(2);
   });
 
+  it('reads junk or a past Retry-After as the default or the floor, never as no wait', async () => {
+    await signedInHome();
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:00:00Z') });
+    vendor(429, {}, { 'retry-after': '1.5' });
+    await expect(readClaudeUsage()).resolves.toMatchObject({ retry_at: '2026-12-10T20:05:00.000Z' });
+
+    await signedInHome();
+    vendor(429, {}, { 'retry-after': 'Thu, 10 Dec 2026 19:00:00 GMT' });
+    await expect(readClaudeUsage()).resolves.toMatchObject({ retry_at: '2026-12-10T20:01:00.000Z' });
+  });
+
+  it('simultaneous requests in one process make one call', async () => {
+    await signedInHome();
+    const fn = vendor(200, { limits: [{ kind: 'session', percent: 9 }] });
+    const answers = await Promise.all([readClaudeUsage(), readClaudeUsage(), readClaudeUsage()]);
+    expect(answers.every((a) => a.ok)).toBe(true);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it('never gives a new CLI sign-in the previous one\'s figures, and keeps accounts\' lockouts apart', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const home = await signedInHome();
+    const creds = join(home, '.claude', '.credentials.json');
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:00:00Z') });
+
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-a', accountUuid: 'acct-a' } }));
+    vendor(429, {}, { 'retry-after': '600' });
+    await readClaudeUsage();
+
+    // Another account signed in with `claude /login`: its own key, so asked.
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-b', accountUuid: 'acct-b' } }));
+    const fn = vendor(200, { limits: [{ kind: 'session', percent: 70 }] });
+    await expect(readClaudeUsage()).resolves.toMatchObject({ ok: true, limits: [{ percent: 70 }] });
+
+    // Account a again, with a rotated token: still inside its lockout.
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-a2', accountUuid: 'acct-a' } }));
+    await expect(readClaudeUsage()).resolves.toMatchObject({ reason: 'rate_limited' });
+    expect(fn).toHaveBeenCalledTimes(1);
+
+    // Without an account id, a rotated token under the same key is asked, not served b's figures.
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-c' } }));
+    const fn2 = vendor(200, { limits: [{ kind: 'session', percent: 1 }] });
+    await readClaudeUsage();
+    writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: 'tok-d' } }));
+    await expect(readClaudeUsage()).resolves.toMatchObject({ ok: true });
+    expect(fn2).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps a long-lived token apart from the CLI sign-in', async () => {
     await signedInHome();
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-10T20:00:00Z') });

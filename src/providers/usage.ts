@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -59,12 +59,16 @@ const DEFAULT_BACKOFF_MS = 5 * 60_000;
 /** The longest lockout believed; a Retry-After beyond it is clamped rather than obeyed for days. */
 const MAX_BACKOFF_MS = 24 * 60 * 60_000;
 
+/** The shortest: a Retry-After of 0 or a date already past (clock skew) still waits this long. */
+const MIN_BACKOFF_MS = 60_000;
+
 /**
  * What every process on this machine knows about the usage endpoint, per sign-in: the last
  * successful answer and when the vendor said to come back. Holds figures and times only. A
  * long-lived token is named by a short one-way fingerprint; the CLI's own sign-in by `cli` and
- * its saved profile name, if any (`cli:work`), because the CLI rotates that token and a lockout
- * has to outlive the rotation. A shared answer is served only to the exact token it was read
+ * the fingerprint of its account id when the credentials carry one (`cli:acct:<hex>`), else its
+ * saved profile name (`cli:work`), else nothing more, because the CLI rotates that token and a
+ * lockout has to outlive the rotation. A shared answer is served only to the exact token it was read
  * with (`token`, a fingerprint), so a switch of account is never answered with the other's figures.
  */
 const STATE_FILE = () => join(homedir(), '.ai-bridge', 'usage-state.json');
@@ -90,6 +94,7 @@ const CLAUDE_CREDENTIALS = () => join(homedir(), '.claude', '.credentials.json')
  */
 export async function readClaudeUsage(): Promise<UsageAnswer> {
   let accessToken: string;
+  let accountKey: string | null = null;
 
   // A long-lived token in use (from the environment or the active one in the
   // token file) is the account Claude runs bill to, so its allowance is the one
@@ -101,8 +106,14 @@ export async function readClaudeUsage(): Promise<UsageAnswer> {
 
   try {
     const raw = await readFile(CLAUDE_CREDENTIALS(), 'utf-8');
-    const parsed = JSON.parse(raw) as { claudeAiOauth?: { accessToken?: unknown } };
+    const parsed = JSON.parse(raw) as {
+      claudeAiOauth?: { accessToken?: unknown; accountUuid?: unknown; emailAddress?: unknown };
+    };
     const token = parsed.claudeAiOauth?.accessToken;
+    const account = [parsed.claudeAiOauth?.accountUuid, parsed.claudeAiOauth?.emailAddress].find(
+      (v): v is string => typeof v === 'string' && v !== '',
+    );
+    if (account) accountKey = `cli:acct:${fingerprint(account)}`;
 
     if (typeof token !== 'string' || token === '') {
       log.debug('Claude credentials present but carry no access token');
@@ -117,6 +128,7 @@ export async function readClaudeUsage(): Promise<UsageAnswer> {
     return { ok: false, reason: 'no_credential' };
   }
 
+  if (accountKey) return remembered(accountKey, accessToken);
   let profile: string | null = null;
   try {
     profile = activeClaudeLogin();
@@ -148,19 +160,37 @@ async function remember(key: string, entry: StateEntry): Promise<void> {
     const dir = join(homedir(), '.ai-bridge');
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const tmp = `${STATE_FILE()}.${randomBytes(4).toString('hex')}.tmp`;
-    await writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
-    await chmod(tmp, 0o600);
-    await rename(tmp, STATE_FILE());
+    try {
+      await writeFile(tmp, JSON.stringify(state), { mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, STATE_FILE());
+    } catch (err) {
+      await rm(tmp, { force: true });
+      throw err;
+    }
   } catch (err) {
     log.debug('Could not write the usage state', { error: (err as Error).message });
   }
 }
 
+/** Asks in flight in this process, by key and token: simultaneous requests share one call. */
+const inFlight = new Map<string, Promise<UsageAnswer>>();
+
 /**
  * Answer from what this machine already knows when that is still good, and ask otherwise.
  * A lockout the vendor set is honoured by every process until it ends.
  */
-async function remembered(key: string, accessToken: string): Promise<UsageAnswer> {
+function remembered(key: string, accessToken: string): Promise<UsageAnswer> {
+  const id = `${key}\n${fingerprint(accessToken)}`;
+  let pending = inFlight.get(id);
+  if (!pending) {
+    pending = rememberedOnce(key, accessToken).finally(() => inFlight.delete(id));
+    inFlight.set(id, pending);
+  }
+  return pending;
+}
+
+async function rememberedOnce(key: string, accessToken: string): Promise<UsageAnswer> {
   const now = Date.now();
   const known = (await readState())[key] ?? {};
 
@@ -188,9 +218,11 @@ function retryAt(header: string | null): string {
   const now = Date.now();
   let wait = DEFAULT_BACKOFF_MS;
   const raw = header?.trim() ?? '';
+  // Delta-seconds, or an HTTP date (which names a weekday or month, so has letters): V8's
+  // Date.parse also reads bare numbers like "1.5" as dates in 2001, which is not one.
   if (/^\d+$/.test(raw)) wait = Number(raw) * 1000;
-  else if (raw !== '' && !Number.isNaN(Date.parse(raw))) wait = Date.parse(raw) - now;
-  wait = Math.min(Math.max(wait, 0), MAX_BACKOFF_MS);
+  else if (/[a-z]/i.test(raw) && !Number.isNaN(Date.parse(raw))) wait = Date.parse(raw) - now;
+  wait = Math.min(Math.max(wait, MIN_BACKOFF_MS), MAX_BACKOFF_MS);
   return new Date(now + wait).toISOString();
 }
 
