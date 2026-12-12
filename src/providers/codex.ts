@@ -853,7 +853,7 @@ export function codexErrorCode(
   cliSessionId: string | null,
   message: string,
 ): 'rate_limited' | 'session_lost' | 'provider_error' {
-  if (/out of credits|hit your usage limit|usage limit (reached|exceeded)|rate limit(ed)? (reached|exceeded)|too many requests|insufficient_quota|\b429\b/i.test(message)) {
+  if (/out of credits|hit your usage limit|usage limit (reached|exceeded)|rate limit(ed)? (reached|exceeded)|too many requests|insufficient_quota|status:? 429/i.test(message)) {
     return 'rate_limited';
   }
   return resumeAwareErrorCode(cliSessionId, message);
