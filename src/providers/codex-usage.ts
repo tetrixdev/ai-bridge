@@ -142,7 +142,7 @@ export function readCodexUsage(command = 'codex', args: string[] = ['app-server'
         if (msg.error) {
           const text = typeof msg.error.message === 'string' ? msg.error.message : '';
           log.warn('codex app-server refused account/rateLimits/read', { message: text.slice(0, 200) });
-          finish({ ok: false, reason: /auth|sign|log ?in|credential|token/i.test(text) ? 'no_credential' : 'failed' });
+          finish({ ok: false, reason: /not logged in|log ?in|sign ?in|authenticat|unauthori[sz]ed|no credentials/i.test(text) ? 'no_credential' : 'failed' });
           return;
         }
         const limits = codexLimitsFrom(msg.result);

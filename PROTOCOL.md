@@ -1086,7 +1086,7 @@ It is still one process per turn: the process ends when the turn does. There is 
 "options": { "effort": "high" }
 ```
 
-Since ai-bridge 0.32.0. Claude only. One of `hello.effort_levels` — `low`, `medium`, `high`, `xhigh`, `max` — and the bridge starts the CLI with `--effort <level>`, on a fresh turn and on a resumed one alike (like `--model`, it is per invocation, so a server sends it on every turn it wants it for). Verified on Claude Code 2.1.287, also together with `--resume`. `--effort` itself is older; `xhigh` needs Claude Code 2.1.111+; on models without `xhigh` the CLI falls back to `high`.
+Since ai-bridge 0.32.0 for Claude (Codex: see below; the heading keeps its name for the links to it). One of `hello.effort_levels` — `low`, `medium`, `high`, `xhigh`, `max` — and the bridge starts the CLI with `--effort <level>`, on a fresh turn and on a resumed one alike (like `--model`, it is per invocation, so a server sends it on every turn it wants it for). Verified on Claude Code 2.1.287, also together with `--resume`. `--effort` itself is older; `xhigh` needs Claude Code 2.1.111+; on models without `xhigh` the CLI falls back to `high`.
 
 Any other value is **ignored**, logged at debug: the turn runs exactly as if the option were absent, at the CLI's default level, and nothing is reported to the server. Absent, `null` or `""` means today's behaviour exactly — no flag. Gemini ignores the option, and so does a bridge without `hello.effort_levels`.
 
@@ -2854,7 +2854,7 @@ The server also tracks heartbeats. If no `ping` is received for 2x the heartbeat
 | `request_timeout_exceeded` | Turn ran past the `request_timeout` wall clock; carries `limit_seconds` | Server notifies user, can retry |
 | `bridge_disconnected` | WebSocket connection lost | Auto-reconnect with backoff |
 | `tool_error` | Tool execution failed | CLI handles gracefully in response |
-| `rate_limited` | CLI provider rate limit hit, or its allowance or credits are spent (Codex: "Your workspace is out of credits…", "You've hit your usage limit"); the message is the CLI's own words | Exponential backoff, notify user. Terminal: `done` follows |
+| `rate_limited` | CLI provider rate limit hit, or its allowance or credits are spent (Codex: "Your workspace is out of credits…", "You've hit your usage limit"); the message is the CLI's own words | Notify the user with the message. A rate limit clears with time (back off); spent credits or allowance do not clear by retrying, so do not retry those. Terminal: `done` follows |
 | `provider_warning` | Non-fatal provider warning (e.g. content policy notice). The request continues; the message is informational | Surface to user as informational notice |
 | `invalid_request` | Malformed request from server | Log and respond with error |
 | `working_dir_not_allowed` | The `working_dir` is not inside a root the operator permitted with `--allow-dir` (or none were permitted). Also emitted on a turn that named NOTHING, when the directory its CLI session is remembered in has since been revoked | Operator restarts the bridge with `--allow-dir`, or the server offers only the `workspaces` from `hello`. Terminal: `done` follows |

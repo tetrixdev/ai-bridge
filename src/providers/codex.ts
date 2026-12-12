@@ -4,8 +4,8 @@
  * Wraps the OpenAI Codex CLI to produce normalized stream events.
  *
  * CLI invocation (the prompt is read from stdin, `-`, never argv: see below):
- *   New session:    codex exec --json --skip-git-repo-check [-m <model>] [--image=<file>...] -- -
- *   Resume session: codex exec resume <SESSION_ID> --json --skip-git-repo-check [-m <model>] -- -
+ *   New session:    codex exec --json --skip-git-repo-check [-m <model>] [--image=<file>...] [-c ...] [--cd <dir>] -- -
+ *   Resume session: codex exec resume <SESSION_ID> --json --skip-git-repo-check [-m <model>] [--image=<file>...] [-c ...] -- -
  *
  * Verified against Codex CLI 0.177.3 (gpt-6.3-astra, ChatGPT sign-in).
  *
@@ -22,7 +22,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -111,6 +111,11 @@ export function resetCodexCdProbe(): void {
   codexSupportsCdPromise = null;
 }
 
+/** Test seam — answer the probe without running codex. */
+export function setCodexCdProbe(supported: boolean): void {
+  codexSupportsCdPromise = Promise.resolve(supported);
+}
+
 /**
  * A reported count, or null.
  *
@@ -194,8 +199,11 @@ export class CodexAdapter extends ProviderAdapter {
     // `exec` and `exec resume`). The `=` form, one flag per file: `-i` takes
     // several values, and in the separate form it would swallow whatever
     // followed it.
+    // The declared type is the server's word: only a file whose first bytes
+    // are that kind of image is handed over, so a mislabelled one stays a path
+    // in the preamble instead of failing the turn when codex cannot load it.
     for (const file of context.attachments ?? []) {
-      if (CODEX_IMAGE_TYPES.has(file.mimeType.toLowerCase())) {
+      if (CODEX_IMAGE_TYPES.has(file.mimeType.toLowerCase()) && await looksLikeImage(file.path)) {
         args.push(`--image=${file.path}`);
       }
     }
@@ -249,11 +257,9 @@ export class CodexAdapter extends ProviderAdapter {
       // posture has to be something the bridge asserts, not something it hopes
       // the local configuration happens to agree with.
       //
-      // NOTE: reasoned, not measured — codex is not installed on the machine
-      // this was developed on, so unlike the Claude equivalent it has not been
-      // verified against the real CLI. `read-only` is the value codex's own
-      // documentation names for this, and it is the default the adapter has
-      // always assumed.
+      // Accepted by Codex 0.177.3. Where Codex's sandbox cannot start (an
+      // Ubuntu with unprivileged user namespaces restricted and no system
+      // bubblewrap), every shell command then fails, which is the safe way.
       args.push('-c', 'sandbox_mode=read-only');
     } else if (context.cliIsolation === 'workspace') {
       // `workspace-write`, explicitly NOT `danger-full-access`: codex may
@@ -277,7 +283,12 @@ export class CodexAdapter extends ProviderAdapter {
     // because the pinned scratch cwd was not a repository, and inside a real
     // checkout it is a no-op. It is left in place because it stays correct for
     // the scratch-directory case, which is still the default.
-    if (await probeCodexSupportsCd()) {
+    //
+    // Fresh sessions only: `codex exec resume` takes no `--cd` (0.177.3:
+    // "unexpected argument '--cd' found"), and passing it there failed every
+    // resumed turn. A resumed session keeps the directory it was started in,
+    // and the child's cwd is set either way.
+    if (!cliSessionId && await probeCodexSupportsCd()) {
       args.push('--cd', context.workingDir);
     }
 
@@ -325,6 +336,19 @@ export class CodexAdapter extends ProviderAdapter {
       let blockIndex = 0;
       /** Tool items whose call block went out, by Codex's item id: their tool_call_id. */
       const openToolCalls = new Map<string, string>();
+      /**
+       * Every call shown as started gets a result: one the turn ended under
+       * (failed, stopped, timed out, crashed) is reported failed, rather than
+       * left looking as if it were still running.
+       */
+      const closeOpenToolCalls = (): void => {
+        for (const toolCallId of openToolCalls.values()) {
+          for (const data of toolResultEventData(toolCallId, 'Error: the turn ended before the call finished', true)) {
+            onEvent({ event: 'tool_result', data });
+          }
+        }
+        openToolCalls.clear();
+      };
       let settled = false;
 
       if (context.mcp) {
@@ -381,6 +405,7 @@ export class CodexAdapter extends ProviderAdapter {
         },
         providerName: 'codex',
         terminalEvent: 'turn.completed',
+        onBeforeFinalize: closeOpenToolCalls,
         getSettled: () => settled,
         setSettled: () => { settled = true; },
         getSessionId: () => sessionId,
@@ -432,7 +457,11 @@ export class CodexAdapter extends ProviderAdapter {
           const tool = describeCodexToolItem(item);
           if (tool !== null) {
             if (type === 'item.updated') return;
-            const itemId = typeof item['id'] === 'string' ? item['id'] : `item_${blockIndex}`;
+            // Without an id a start cannot be paired with its completion:
+            // such a call is shown once, whole, when it completes.
+            const hasId = typeof item['id'] === 'string' && item['id'] !== '';
+            if (!hasId && type === 'item.started') return;
+            const itemId = hasId ? item['id'] as string : `noid_${blockIndex}`;
             let toolCallId = openToolCalls.get(itemId);
             if (toolCallId === undefined) {
               // Codex numbers items per run (`item_0`, `item_1`, ...), so the
@@ -501,6 +530,7 @@ export class CodexAdapter extends ProviderAdapter {
           // have settled the stream before turn.completed arrives.
           if (settled) return;
 
+          closeOpenToolCalls();
           const usage = parsed['usage'] as Record<string, unknown> | undefined;
 
           onEvent({
@@ -532,6 +562,7 @@ export class CodexAdapter extends ProviderAdapter {
           // finalizer says why, with the limit when a bound fired.
           if (stoppedByUs(signal, timeouts)) return;
 
+          closeOpenToolCalls();
           const error = parsed['error'] as Record<string, unknown> | undefined;
           const message = (error?.['message'] as string) ?? 'Codex turn failed';
           log.warn('Codex turn failed', { message: message.substring(0, 200) });
@@ -552,6 +583,7 @@ export class CodexAdapter extends ProviderAdapter {
           // See turn.failed below.
           if (stoppedByUs(signal, timeouts)) return;
 
+          closeOpenToolCalls();
           const message = (parsed['message'] as string) ?? 'Unknown Codex error';
           log.warn('Codex error event', { message: message.substring(0, 200) });
 
@@ -682,7 +714,8 @@ async function readCodexConfiguredModel(): Promise<string | null> {
  * empty mean "not asked". A level outside CODEX_EFFORT_LEVELS, or one the
  * named model does not list in models_cache.json, is ignored (logged at
  * debug) and the turn runs at the model's default — never an error, as for
- * Claude. With no model named, or no cache, the level is passed as asked.
+ * Claude. With no model named the configured one is checked; with none
+ * configured, or no cache, the level is passed as asked.
  */
 export async function resolveCodexEffort(value: unknown, model: string | null): Promise<string | null> {
   if (value === undefined || value === null || value === '') return null;
@@ -692,13 +725,16 @@ export async function resolveCodexEffort(value: unknown, model: string | null): 
     });
     return null;
   }
-  if (model !== null) {
-    const entry = (await readCodexModelsCache())?.find((m) => m.slug === model);
+  // With no model named, the one the CLI will run: the operator's configured
+  // model, when there is one.
+  const effective = model ?? await readCodexConfiguredModel();
+  if (effective !== null) {
+    const entry = (await readCodexModelsCache())?.find((m) => m.slug === effective);
     const levels = entry?.supported_reasoning_levels
       ?.map((l) => l.effort)
       .filter((l): l is string => typeof l === 'string');
     if (levels && levels.length > 0 && !levels.includes(value)) {
-      log.debug('Ignoring options.effort the model does not take', { effort: value, model });
+      log.debug('Ignoring options.effort the model does not take', { effort: value, model: effective });
       return null;
     }
   }
@@ -809,14 +845,36 @@ export function describeCodexToolItem(item: Record<string, unknown>): CodexToolC
  * up" from a fault; the message stays Codex's own words, which say which.
  * Seen on Codex 0.177.3: "Your workspace is out of credits. Ask your workspace
  * owner to refill in order to continue." and "You've hit your usage limit".
+ * Narrow on purpose: a local failure that merely mentions a quota (a full
+ * disk's "Disk quota exceeded") must stay a fault, not "try later".
  * Everything else is classified as before (session_lost on a lost resume).
  */
 export function codexErrorCode(
   cliSessionId: string | null,
   message: string,
 ): 'rate_limited' | 'session_lost' | 'provider_error' {
-  if (/out of credits|usage limit|rate limit|too many requests|quota/i.test(message)) {
+  if (/out of credits|hit your usage limit|usage limit (reached|exceeded)|rate limit(ed)? (reached|exceeded)|too many requests|insufficient_quota|\b429\b/i.test(message)) {
     return 'rate_limited';
   }
   return resumeAwareErrorCode(cliSessionId, message);
+}
+
+/** Whether the file starts like a PNG, JPEG, GIF or WebP image. */
+export async function looksLikeImage(path: string): Promise<boolean> {
+  try {
+    const handle = await open(path, 'r');
+    try {
+      const head = Buffer.alloc(12);
+      const { bytesRead } = await handle.read(head, 0, 12, 0);
+      const b = head.subarray(0, bytesRead);
+      return (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+        || (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff)
+        || (b.length >= 6 && /^GIF8[79]a$/.test(b.subarray(0, 6).toString('latin1')))
+        || (b.length >= 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP');
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return false;
+  }
 }
