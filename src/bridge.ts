@@ -56,6 +56,7 @@ import { PROTOCOL_VERSION, BRIDGE_VERSION } from './protocol/version.js';
 import { ProviderAdapter, type ExecutionContext, type AdapterStreamEvent } from './providers/base.js';
 import { detectProviders } from './providers/detector.js';
 import { readClaudeUsage } from './providers/usage.js';
+import { readCodexUsage } from './providers/codex-usage.js';
 import { ToolResolver } from './tools/resolver.js';
 import { toolResolveAnswer } from './tools/content.js';
 import { LOCAL_EXECUTION_OFF, refusalReason, runsLocally, type LocalExecutionConfig } from './local/gate.js';
@@ -1241,16 +1242,16 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   private handleUsageRequestMessage(message: UsageRequestMessage): void {
     const target = this.usageTargetFor(message.provider);
 
-    // Only Claude has a subscription allowance to report. Anything else, including "we cannot
-    // tell which CLI is meant", is answered as unsupported rather than guessed at: reporting
-    // one CLI's subscription while another is answering the conversation is worse than
-    // reporting nothing, because the number looks right.
-    if (target !== 'claude') {
+    // Claude and Codex have a subscription allowance to report. Anything else, including "we
+    // cannot tell which CLI is meant", is answered as unsupported rather than guessed at:
+    // reporting one CLI's subscription while another is answering the conversation is worse
+    // than reporting nothing, because the number looks right.
+    if (target !== 'claude' && target !== 'codex') {
       this.send({ type: 'usage_result', id: message.id, ok: false, reason: 'unsupported' });
       return;
     }
 
-    readClaudeUsage().then(
+    (target === 'codex' ? readCodexUsage() : readClaudeUsage()).then(
       (answer) => {
         this.send(
           answer.ok
@@ -2189,7 +2190,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       app_code: APP_CODE_REVISION,
       // One turn held to the server's tools (ai_request.cli_isolation, turnPosture).
       turn_isolation: TURN_ISOLATION_REVISION,
-      // The levels `options.effort` takes (Claude only; others ignore the option).
+      // The levels `options.effort` takes (Claude and Codex; Gemini ignores the option).
       effort_levels: [...CLAUDE_EFFORT_LEVELS],
       // The values `options.thinking_display` takes (Claude only; others ignore it).
       thinking_displays: [...CLAUDE_THINKING_DISPLAYS],
@@ -3210,6 +3211,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
         silenceTimeoutSeconds,
         cliSessionId,
         attachmentDir: saved.length > 0 ? attachmentDirFor(request_id) : null,
+        attachments: saved.map((a) => ({ path: a.path, mimeType: a.mimeType })),
         bridgeEnv: bridgeEnvResolution.values,
         bridgeAddendum: bridgePrompt.text,
         bridgeHelperAddendum: bridgePrompt.helperText,

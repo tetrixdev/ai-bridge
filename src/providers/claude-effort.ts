@@ -6,7 +6,7 @@
  * and the turn runs exactly as it would without the option: an unknown level
  * must never fail a turn, and the bridge does not guess what a server meant.
  * Verified on Claude Code 2.1.287, which accepts all five levels, also together
- * with `--resume`. Advertised as `hello.effort_levels`. Codex and Gemini ignore it.
+ * with `--resume`. Advertised as `hello.effort_levels`. Codex takes the same list (codex.ts); Gemini ignores it.
  */
 
 import { createLogger } from '../utils/logger.js';

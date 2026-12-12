@@ -3,22 +3,26 @@
  *
  * Wraps the OpenAI Codex CLI to produce normalized stream events.
  *
- * CLI invocation:
- *   New session:    codex exec --json --skip-git-repo-check -m <model> "<user message>"
- *   Resume session: codex exec resume <SESSION_ID> --json --skip-git-repo-check "<user message>"
+ * CLI invocation (the prompt is read from stdin, `-`, never argv: see below):
+ *   New session:    codex exec --json --skip-git-repo-check [-m <model>] [--image=<file>...] [-c ...] [--cd <dir>] -- -
+ *   Resume session: codex exec resume <SESSION_ID> --json --skip-git-repo-check [-m <model>] [--image=<file>...] [-c ...] -- -
+ *
+ * Verified against Codex CLI 0.177.3 (gpt-6.3-astra, ChatGPT sign-in).
  *
  * Output format (NDJSON):
  *   {"type":"thread.started","thread_id":"..."}
  *   {"type":"turn.started"}
  *   {"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"..."}}
- *   {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"..."}}
+ *   {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"...","phase":"final_answer"}}
+ *   {"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"...","status":"in_progress"}}
+ *   {"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"...","aggregated_output":"...","exit_code":0,"status":"completed"}}
  *   {"type":"turn.completed","usage":{"input_tokens":...,"output_tokens":...}}
  *   {"type":"error","message":"..."}
  *   {"type":"turn.failed","error":{"message":"..."}}
  */
 
 import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -32,17 +36,27 @@ import { boundArgumentText, boundArguments, safeStringify, toolResultEventData, 
 import { createLogger, isDebugEnabled } from '../utils/logger.js';
 import { stopTurn, stoppedByUs } from './stop.js';
 import { logIgnoredSubagentPrompt } from './subagent-prompt.js';
+import { CLAUDE_EFFORT_LEVELS } from './claude-effort.js';
 
 const log = createLogger('CodexAdapter');
 
 /**
- * Default model to use when no model is specified in the request options.
- *
- * gpt-5.2-codex (the Codex CLI default) is NOT available on ChatGPT Team
- * plans. gpt-5.3-codex is the best coding-optimized model that works
- * with both API key and ChatGPT auth modes.
+ * The image types `codex exec --image` takes. An attachment of one of these is
+ * handed to the model as an image as well as named in the preamble, so it is
+ * SEEN rather than left as a path the model would have to open with a shell
+ * it may not have (the `isolated` sandbox, or a machine where codex's sandbox
+ * cannot start).
  */
-const DEFAULT_MODEL = 'gpt-5.3-codex';
+const CODEX_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+/**
+ * The levels `options.effort` takes for Codex, passed as
+ * `-c model_reasoning_effort=<level>`. The same list the bridge advertises as
+ * `hello.effort_levels` (it is Claude's, and every one of them is a Codex
+ * level too); a model whose own list (models_cache.json) lacks the level gets
+ * none, and runs at its default.
+ */
+const CODEX_EFFORT_LEVELS: readonly string[] = CLAUDE_EFFORT_LEVELS;
 
 /**
  * Whether the installed codex accepts `--cd`, probed once per process.
@@ -97,6 +111,11 @@ export function resetCodexCdProbe(): void {
   codexSupportsCdPromise = null;
 }
 
+/** Test seam — answer the probe without running codex. */
+export function setCodexCdProbe(supported: boolean): void {
+  codexSupportsCdPromise = Promise.resolve(supported);
+}
+
 /**
  * A reported count, or null.
  *
@@ -131,8 +150,15 @@ export class CodexAdapter extends ProviderAdapter {
     // Build CLI arguments
     let args: string[];
 
-    // Use the model from request options, or fall back to the default
-    const model = request.options?.model ?? DEFAULT_MODEL;
+    // `-m` only when the request names a model. Absent means the CLI's own
+    // default (PROTOCOL.md, options): a model named here would freeze today's
+    // choice, and that is what broke — the `gpt-5.3-codex` this adapter used to
+    // name is refused on a ChatGPT sign-in by Codex 0.177 ("The 'gpt-5.3-codex'
+    // model is not supported when using Codex with a ChatGPT account"), so
+    // every Codex chat without a model failed.
+    const model = typeof request.options?.model === 'string' && request.options.model !== ''
+      ? request.options.model
+      : null;
 
     if (cliSessionId) {
       // Resume an existing session.
@@ -145,10 +171,6 @@ export class CodexAdapter extends ProviderAdapter {
         '--json',
         '--skip-git-repo-check',
       ];
-      // Pass model flag on resume if specified in request options
-      if (request.options?.model) {
-        args.push('-m', request.options.model);
-      }
       log.debug('Resuming session', { cliSessionId });
     } else {
       // New session.
@@ -161,8 +183,29 @@ export class CodexAdapter extends ProviderAdapter {
         'exec',
         '--json',
         '--skip-git-repo-check',
-        '-m', model,
       ];
+    }
+    if (model !== null) {
+      args.push('-m', model);
+    }
+
+    // Thinking level (options.effort), when the model takes it.
+    const effort = await resolveCodexEffort(request.options?.effort, model);
+    if (effort !== null) {
+      args.push('-c', `model_reasoning_effort=${effort}`);
+    }
+
+    // Image attachments, handed over as images (`--image`, accepted by both
+    // `exec` and `exec resume`). The `=` form, one flag per file: `-i` takes
+    // several values, and in the separate form it would swallow whatever
+    // followed it.
+    // The declared type is the server's word: only a file whose first bytes
+    // are that kind of image is handed over, so a mislabelled one stays a path
+    // in the preamble instead of failing the turn when codex cannot load it.
+    for (const file of context.attachments ?? []) {
+      if (CODEX_IMAGE_TYPES.has(file.mimeType.toLowerCase()) && await looksLikeImage(file.path)) {
+        args.push(`--image=${file.path}`);
+      }
     }
 
     // Surface the model's reasoning. Codex's `exec --json` stream only emits
@@ -214,11 +257,9 @@ export class CodexAdapter extends ProviderAdapter {
       // posture has to be something the bridge asserts, not something it hopes
       // the local configuration happens to agree with.
       //
-      // NOTE: reasoned, not measured — codex is not installed on the machine
-      // this was developed on, so unlike the Claude equivalent it has not been
-      // verified against the real CLI. `read-only` is the value codex's own
-      // documentation names for this, and it is the default the adapter has
-      // always assumed.
+      // Accepted by Codex 0.177.3. Where Codex's sandbox cannot start (an
+      // Ubuntu with unprivileged user namespaces restricted and no system
+      // bubblewrap), every shell command then fails, which is the safe way.
       args.push('-c', 'sandbox_mode=read-only');
     } else if (context.cliIsolation === 'workspace') {
       // `workspace-write`, explicitly NOT `danger-full-access`: codex may
@@ -242,14 +283,21 @@ export class CodexAdapter extends ProviderAdapter {
     // because the pinned scratch cwd was not a repository, and inside a real
     // checkout it is a no-op. It is left in place because it stays correct for
     // the scratch-directory case, which is still the default.
-    if (await probeCodexSupportsCd()) {
+    //
+    // Fresh sessions only: `codex exec resume` takes no `--cd` (0.177.3:
+    // "unexpected argument '--cd' found"), and passing it there failed every
+    // resumed turn. A resumed session keeps the directory it was started in,
+    // and the child's cwd is set either way.
+    if (!cliSessionId && await probeCodexSupportsCd()) {
       args.push('--cd', context.workingDir);
     }
 
-    // Build the prompt positional argument. The prompt is appended LAST, after
-    // every option flag, so Codex's argument parser never mistakes it for a
-    // flag value. No tool manifest is appended — Codex discovers
-    // server-declared tools through the MCP server.
+    // The prompt goes in on STDIN (`-`), never as an argument. Linux caps one
+    // argument at 128 KB (MAX_ARG_STRLEN) and the spawn then dies with
+    // `spawn E2BIG` before codex ever runs: a fresh session carries the whole
+    // system prompt and the folded conversation history, which together pass
+    // that easily. Claude has been fed by stdin for the same reason. `--`
+    // first, so nothing before it (an `--image=` value) can claim the `-`.
     //
     // Codex has no dedicated --system-prompt flag, so the resolved system
     // prompt is concatenated. With no server prompt only the addendum is
@@ -264,11 +312,10 @@ export class CodexAdapter extends ProviderAdapter {
           context.bridgeAddendum,
         )
       : null;
-    if (systemPrompt !== null) {
-      args.push('--', buildCombinedPrompt(systemPrompt, userMessage));
-    } else {
-      args.push(userMessage);
-    }
+    const prompt = systemPrompt !== null
+      ? buildCombinedPrompt(systemPrompt, userMessage)
+      : userMessage;
+    args.push('--', '-');
 
     // Codex CLI does not support max_tokens directly — log a warning only; do
     // not emit a stream error (the server has no actionable response and it
@@ -287,6 +334,21 @@ export class CodexAdapter extends ProviderAdapter {
     return new Promise<string | null>((resolve) => {
       let sessionId: string | null = null;
       let blockIndex = 0;
+      /** Tool items whose call block went out, by Codex's item id: their tool_call_id. */
+      const openToolCalls = new Map<string, string>();
+      /**
+       * Every call shown as started gets a result: one the turn ended under
+       * (failed, stopped, timed out, crashed) is reported failed, rather than
+       * left looking as if it were still running.
+       */
+      const closeOpenToolCalls = (): void => {
+        for (const toolCallId of openToolCalls.values()) {
+          for (const data of toolResultEventData(toolCallId, 'Error: the turn ended before the call finished', true)) {
+            onEvent({ event: 'tool_result', data });
+          }
+        }
+        openToolCalls.clear();
+      };
       let settled = false;
 
       if (context.mcp) {
@@ -304,7 +366,7 @@ export class CodexAdapter extends ProviderAdapter {
           : { ...context.bridgeEnv },
       );
 
-      const child = this.spawnCli('codex', args, env, undefined, context.workingDir);
+      const child = this.spawnCli('codex', args, env, prompt, context.workingDir);
 
       // Enforce the server-configured request_timeout (ai-bridge#2).
       timeouts = startTurnTimeouts({
@@ -343,6 +405,7 @@ export class CodexAdapter extends ProviderAdapter {
         },
         providerName: 'codex',
         terminalEvent: 'turn.completed',
+        onBeforeFinalize: closeOpenToolCalls,
         getSettled: () => settled,
         setSettled: () => { settled = true; },
         getSessionId: () => sessionId,
@@ -382,183 +445,82 @@ export class CodexAdapter extends ProviderAdapter {
           return;
         }
 
-        // ── item.completed ─────────────────────────────────
-        if (type === 'item.completed') {
+        // ── item.started / item.updated / item.completed ───
+        if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
           const item = parsed['item'] as Record<string, unknown> | undefined;
           if (!item) return;
-
           const itemType = item['type'] as string;
 
-          if (itemType === 'agent_message') {
-            // Text response from the model
-            const text = item['text'] as string;
-            if (!text) return;
+          // A tool Codex runs: its call block goes out when it starts, so the
+          // chat shows what is running while it runs; the result follows on
+          // completion. A call first seen completed gets both at once.
+          const tool = describeCodexToolItem(item);
+          if (tool !== null) {
+            if (type === 'item.updated') return;
+            // Without an id a start cannot be paired with its completion:
+            // such a call is shown once, whole, when it completes.
+            const hasId = typeof item['id'] === 'string' && item['id'] !== '';
+            if (!hasId && type === 'item.started') return;
+            const itemId = hasId ? item['id'] as string : `noid_${blockIndex}`;
+            let toolCallId = openToolCalls.get(itemId);
+            if (toolCallId === undefined) {
+              // Codex numbers items per run (`item_0`, `item_1`, ...), so the
+              // same id comes back on every turn of a conversation. A consumer
+              // keys calls by id across the conversation; prefixing the request
+              // id keeps two turns' calls apart.
+              toolCallId = `codex_${requestId}_${itemId}`;
+              openToolCalls.set(itemId, toolCallId);
+              onEvent({
+                event: 'block_start',
+                data: {
+                  block_index: blockIndex,
+                  block_type: 'tool_call',
+                  tool_name: tool.name,
+                  tool_call_id: toolCallId,
+                },
+              });
+              onEvent({ event: 'block_delta', data: { block_index: blockIndex, content: tool.args } });
+              onEvent({ event: 'block_stop', data: { block_index: blockIndex } });
+              blockIndex++;
+            }
+            if (type !== 'item.completed') return;
+            openToolCalls.delete(itemId);
 
-            onEvent({
-              event: 'block_start',
-              data: { block_index: blockIndex, block_type: 'text' },
-            });
-
-            onEvent({
-              event: 'block_delta',
-              data: { block_index: blockIndex, content: text },
-            });
-
-            onEvent({
-              event: 'block_stop',
-              data: { block_index: blockIndex },
-            });
-
-            blockIndex++;
-          } else if (itemType === 'reasoning') {
-            // Thinking / reasoning from the model
-            const text = (item['text'] as string) ?? '';
-            if (!text) return;
-
-            onEvent({
-              event: 'block_start',
-              data: { block_index: blockIndex, block_type: 'thinking' },
-            });
-
-            onEvent({
-              event: 'block_delta',
-              data: { block_index: blockIndex, content: text },
-            });
-
-            onEvent({
-              event: 'block_stop',
-              data: { block_index: blockIndex },
-            });
-
-            blockIndex++;
-          } else if (itemType === 'error') {
-            // Not ours to report if we are the ones who stopped this turn: the
-            // finalizer says why, with the limit when a bound fired.
-            if (stoppedByUs(signal, timeouts)) return;
-
-            // Error item
-            const message = (item['message'] as string) ?? 'Unknown Codex error';
-            log.warn('Codex error item', { message: message.substring(0, 200) });
-
-            onEvent({
-              event: 'error',
-              data: { code: resumeAwareErrorCode(cliSessionId, message), message },
-            });
-            // Emit done after error so the server always gets a terminal event.
-            onEvent({ event: 'done', data: {} });
-            settled = true;
-          } else if (itemType === 'mcp_tool_call') {
-            // Codex invoked one of the bridge's MCP tools. Surface it as a
-            // `tool_call` block followed by a `tool_result` event so the chat
-            // UI shows the tool name, arguments, and result — mirroring how
-            // Claude and Gemini tool calls are rendered.
-            //
-            // Item shape (from codex >= 0.131 with MCP integration):
-            //   { id, type: 'mcp_tool_call', server, tool, arguments?, result?, status, error? }
-            // Field naming differs slightly across codex versions; we read
-            // defensively (server|server_name, tool|tool_name, etc.).
-            const server = (item['server'] as string) ?? (item['server_name'] as string) ?? '';
-            const toolName = (item['tool'] as string) ?? (item['tool_name'] as string) ?? '';
-            const args = item['arguments'] as unknown;
-            const result = item['result'] as unknown;
-            const status = item['status'] as string | undefined;
-            const errorField = item['error'];
-            const toolCallId = (item['id'] as string) ?? `mcp_${Date.now()}`;
-
-            // Argument payload — codex sometimes ships this pre-stringified,
-            // sometimes as an object. Normalise to a JSON string so the chat
-            // UI doesn't have to special-case the shape.
-            // The bound is OUTSIDE the ternary. Inside it, the pre-stringified
-            // branch — which the comment above says Codex sometimes takes —
-            // went out unbounded, and a 1.8MB argument payload then tore down
-            // the connection. Guarded too, for the readline listener.
-            // The object branch bounds by STRUCTURE, like the other adapters:
-            // keys survive and the result stays valid JSON. The pre-stringified
-            // branch has only text to work with, so it takes the text bound —
-            // and it takes it OUTSIDE the ternary, because sitting inside it is
-            // how that branch went out unbounded through two review rounds.
-            const argsContent = typeof args === 'string'
-              // boundArgumentText, not boundResult: 64KB in raw bytes, the
-              // ceiling the consumer measures. The sibling path in
-              // claude-partial.ts was fixed for exactly this and this one was
-              // missed — the third time on this branch that one of a pair got
-              // the fix and the other did not.
-              ? boundArgumentText(args)
-              : boundArguments(args ?? {});
-
-            onEvent({
-              event: 'block_start',
-              data: {
-                block_index: blockIndex,
-                block_type: 'tool_call',
-                tool_name: toolName,
-                tool_call_id: toolCallId,
-              },
-            });
-            onEvent({
-              event: 'block_delta',
-              data: { block_index: blockIndex, content: argsContent },
-            });
-            onEvent({
-              event: 'block_stop',
-              data: { block_index: blockIndex },
-            });
-            blockIndex++;
-
-            // Error → human-readable string. Codex's `error` field can be a
-            // plain string OR an object with nested fields; templating an
-            // object directly produced "Error: [object Object]" in the chat
-            // UI before this normalisation.
-            const errorMsg = typeof errorField === 'string'
-              ? errorField
-              : errorField != null
-                ? safeStringify(errorField, '"unserialisable error"')
-                : undefined;
-
-            // Result. Codex emits a single combined item for begin+end of an
-            // MCP call (unlike local_shell_call which is split), so the
-            // tool_result follows immediately after the tool_call block.
-            // Codex's own vocabulary for an MCP call is `in_progress` /
-            // `completed` / `failed` (openai/codex, sdk/typescript/src/items.ts);
-            // older builds said `error`. Reading ONLY `error` meant a `failed`
-            // call with no `error` field was reported as a success — the exact
-            // inversion a consumer cannot recover from, since nothing else in
-            // the frame contradicts it.
-            const failed = status === 'failed' || status === 'error' || errorMsg !== undefined;
-            const succeeded = status === 'completed' && errorMsg === undefined;
-
-            const resultText = failed
-              ? `Error: ${errorMsg ?? 'tool call failed'}`
-              // An image the tool returned (tool_resolve.content) is described,
-              // not forwarded: the echo goes to the server (withoutBinaryParts).
-              : (typeof result === 'string' ? result : safeStringify(withoutBinaryParts(result ?? null), 'null'));
-
-            // `is_error` is structural, alongside the `Error: ` prefix above
-            // rather than instead of it: the prefix stays for consumers that
-            // already read it, but a tool legitimately printing "Error: no
-            // matches" is indistinguishable from a failure by text alone.
-            //
-            // Passed ONLY when Codex reported a VERDICT — absent means "not
-            // reported" and never "succeeded".
-            for (const data of toolResultEventData(
-              toolCallId,
-              resultText,
-              failed || succeeded ? failed : undefined,
-            )) {
+            // `is_error` is passed ONLY when Codex reported a verdict — absent
+            // means "not reported" and never "succeeded".
+            for (const data of toolResultEventData(toolCallId, tool.result, tool.failed)) {
               onEvent({ event: 'tool_result', data });
             }
-
-            log.info('Codex MCP tool call surfaced', {
-              server,
-              toolName,
-              status,
-              hasError: errorMsg !== undefined,
-            });
+            log.info('Codex tool call surfaced', { itemType, toolName: tool.name, failed: tool.failed });
+            return;
           }
-          // function_call / function_call_output / local_shell_call items are
-          // Codex's own internal tool execution and not relayed — in
-          // `isolated` mode local_shell_call runs in the read-only sandbox
-          // (no writes, no network; it can still read files).
+
+          if (type !== 'item.completed') return;
+
+          if (itemType === 'agent_message' || itemType === 'reasoning') {
+            // Text response (agent_message, `phase` commentary or
+            // final_answer: both are the model speaking to the person) or a
+            // reasoning summary.
+            const text = typeof item['text'] === 'string' ? item['text'] : '';
+            if (!text) return;
+
+            onEvent({
+              event: 'block_start',
+              data: { block_index: blockIndex, block_type: itemType === 'reasoning' ? 'thinking' : 'text' },
+            });
+            onEvent({ event: 'block_delta', data: { block_index: blockIndex, content: text } });
+            onEvent({ event: 'block_stop', data: { block_index: blockIndex } });
+            blockIndex++;
+          } else if (itemType === 'error') {
+            // An error ITEM is Codex's non-fatal kind (its SDK: "ErrorItem"):
+            // a warning the turn goes on after, such as "Model metadata for
+            // `x` not found. Defaulting to fallback metadata". Ending the turn
+            // on one cut off a turn that then carried on and answered; a fatal
+            // error arrives as `error` / `turn.failed`, handled below.
+            const message = typeof item['message'] === 'string' ? item['message'] : 'Unknown Codex error';
+            log.warn('Codex warning item', { message: message.substring(0, 200) });
+          }
+          // Other items (todo_list, and kinds a newer Codex adds) are not relayed.
           return;
         }
 
@@ -568,6 +530,7 @@ export class CodexAdapter extends ProviderAdapter {
           // have settled the stream before turn.completed arrives.
           if (settled) return;
 
+          closeOpenToolCalls();
           const usage = parsed['usage'] as Record<string, unknown> | undefined;
 
           onEvent({
@@ -591,16 +554,22 @@ export class CodexAdapter extends ProviderAdapter {
 
         // ── turn.failed ────────────────────────────────────
         if (type === 'turn.failed') {
-          // See the error item above.
+          // Codex writes the reason twice, as a top-level `error` and then as
+          // this; the first already ended the turn, and a second error frame
+          // would show the person the same failure twice.
+          if (settled) return;
+          // Not ours to report if we are the ones who stopped this turn: the
+          // finalizer says why, with the limit when a bound fired.
           if (stoppedByUs(signal, timeouts)) return;
 
+          closeOpenToolCalls();
           const error = parsed['error'] as Record<string, unknown> | undefined;
           const message = (error?.['message'] as string) ?? 'Codex turn failed';
           log.warn('Codex turn failed', { message: message.substring(0, 200) });
 
           onEvent({
             event: 'error',
-            data: { code: resumeAwareErrorCode(cliSessionId, message), message },
+            data: { code: codexErrorCode(cliSessionId, message), message },
           });
 
           onEvent({ event: 'done', data: {} });
@@ -610,9 +579,11 @@ export class CodexAdapter extends ProviderAdapter {
 
         // ── error (top-level) ──────────────────────────────
         if (type === 'error') {
-          // See the error item above.
+          if (settled) return;
+          // See turn.failed below.
           if (stoppedByUs(signal, timeouts)) return;
 
+          closeOpenToolCalls();
           const message = (parsed['message'] as string) ?? 'Unknown Codex error';
           log.warn('Codex error event', { message: message.substring(0, 200) });
 
@@ -620,7 +591,7 @@ export class CodexAdapter extends ProviderAdapter {
           // Codex exits with code 0 after this and no turn.failed follows.
           onEvent({
             event: 'error',
-            data: { code: resumeAwareErrorCode(cliSessionId, message), message },
+            data: { code: codexErrorCode(cliSessionId, message), message },
           });
           onEvent({ event: 'done', data: {} });
           settled = true;
@@ -670,39 +641,240 @@ export class CodexAdapter extends ProviderAdapter {
   }
 
   async listModels(): Promise<ModelInfo[]> {
-    try {
-      const cachePath = join(homedir(), '.codex', 'models_cache.json');
-      const raw = await readFile(cachePath, 'utf-8');
-      const cache = JSON.parse(raw) as {
-        models?: Array<{
-          slug: string;
-          display_name: string;
-          description?: string;
-          visibility?: string;
-        }>;
-      };
-
-      if (!cache.models || !Array.isArray(cache.models)) {
-        log.warn('Codex models cache is empty or invalid');
-        return [];
-      }
-
-      return cache.models
-        .filter((m) => m.visibility !== 'hide') // Exclude hidden models like codex-auto-review
-        .map((m) => ({
-          id: m.slug,
-          name: m.display_name,
-          description: m.description,
-          is_default: m.slug === DEFAULT_MODEL,
-        }));
-    } catch (err) {
-      log.warn('Failed to read Codex models cache. Run codex once to populate models cache. Showing default model only.', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      // Fallback: return just the default model
-      return [
-        { id: DEFAULT_MODEL, name: DEFAULT_MODEL, is_default: true },
-      ];
+    const cache = await readCodexModelsCache();
+    if (cache === null) {
+      // No cache yet (codex never ran here) or an unreadable one. Nothing is
+      // guessed: an empty list leaves the model to the CLI's own default, and
+      // a server reads it as "no model to pick" rather than as a model that
+      // may be refused (the old fallback named one a ChatGPT sign-in refuses).
+      log.warn('Failed to read the Codex models cache. Run codex once to populate it.');
+      return [];
     }
+    const configured = await readCodexConfiguredModel();
+    return cache
+      .filter((m) => m.visibility !== 'hide') // Exclude hidden models like codex-auto-review
+      .map((m) => ({
+        id: m.slug,
+        name: m.display_name ?? m.slug,
+        description: m.description,
+        // The model codex runs when the request names none: the operator's
+        // `model` in ~/.codex/config.toml. Without one nothing is marked, since
+        // the CLI's built-in choice is not written anywhere the bridge can read.
+        is_default: m.slug === configured,
+      }));
+  }
+}
+
+/** One entry of ~/.codex/models_cache.json, as far as the bridge reads it. */
+interface CodexCachedModel {
+  slug: string;
+  display_name?: string;
+  description?: string;
+  visibility?: string;
+  supported_reasoning_levels?: Array<{ effort?: string }>;
+}
+
+function codexHome(): string {
+  const fromEnv = process.env['CODEX_HOME'];
+  return fromEnv && fromEnv !== '' ? fromEnv : join(homedir(), '.codex');
+}
+
+/** The models codex last fetched for this sign-in, or null when there is no readable cache. */
+async function readCodexModelsCache(): Promise<CodexCachedModel[] | null> {
+  try {
+    const raw = await readFile(join(codexHome(), 'models_cache.json'), 'utf-8');
+    const cache = JSON.parse(raw) as { models?: unknown };
+    if (!Array.isArray(cache.models)) return null;
+    return cache.models.filter(
+      (m): m is CodexCachedModel => typeof m === 'object' && m !== null && typeof (m as CodexCachedModel).slug === 'string',
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** `model = "..."` at the top level of ~/.codex/config.toml, or null. */
+async function readCodexConfiguredModel(): Promise<string | null> {
+  try {
+    const raw = await readFile(join(codexHome(), 'config.toml'), 'utf-8');
+    for (const line of raw.split('\n')) {
+      // Top level only: the first table header ends it.
+      if (/^\s*\[/.test(line)) break;
+      const m = /^\s*model\s*=\s*["']([^"']+)["']/.exec(line);
+      if (m) return m[1] ?? null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The level to pass for `options.effort`, or null for none. Absent, null and
+ * empty mean "not asked". A level outside CODEX_EFFORT_LEVELS, or one the
+ * named model does not list in models_cache.json, is ignored (logged at
+ * debug) and the turn runs at the model's default — never an error, as for
+ * Claude. With no model named the configured one is checked; with none
+ * configured, or no cache, the level is passed as asked.
+ */
+export async function resolveCodexEffort(value: unknown, model: string | null): Promise<string | null> {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || !CODEX_EFFORT_LEVELS.includes(value)) {
+    log.debug('Ignoring unsupported options.effort', {
+      effort: typeof value === 'string' ? value.slice(0, 64) : typeof value,
+    });
+    return null;
+  }
+  // With no model named, the one the CLI will run: the operator's configured
+  // model, when there is one.
+  const effective = model ?? await readCodexConfiguredModel();
+  if (effective !== null) {
+    const entry = (await readCodexModelsCache())?.find((m) => m.slug === effective);
+    const levels = entry?.supported_reasoning_levels
+      ?.map((l) => l.effort)
+      .filter((l): l is string => typeof l === 'string');
+    if (levels && levels.length > 0 && !levels.includes(value)) {
+      log.debug('Ignoring options.effort the model does not take', { effort: value, model: effective });
+      return null;
+    }
+  }
+  return value;
+}
+
+/** A tool call Codex reported, as the chat shows it. */
+interface CodexToolCall {
+  /** The name the server is told (`mcp__<server>__<tool>` for an MCP tool, as Claude names them). */
+  name: string;
+  /** The arguments as JSON text, bounded. */
+  args: string;
+  /** What the call returned, or an `Error: ` line. Meaningful only on completion. */
+  result: string;
+  /** true failed, false succeeded, undefined: Codex gave no verdict (yet). */
+  failed: boolean | undefined;
+}
+
+/**
+ * The tool call a Codex item stands for, or null when the item is not one.
+ *
+ * Read defensively: field names have moved between Codex versions
+ * (server|server_name, tool|tool_name), and an item Codex adds later must not
+ * break a turn. Shapes, as Codex 0.177.3 writes them:
+ *   mcp_tool_call     { server, tool, arguments, result, error, status: in_progress|completed|failed }
+ *   command_execution { command, aggregated_output, exit_code, status: in_progress|completed|failed|declined }
+ *   file_change       { changes: [{ path, kind }], status: completed|failed }
+ *   web_search        { query }
+ */
+export function describeCodexToolItem(item: Record<string, unknown>): CodexToolCall | null {
+  const status = typeof item['status'] === 'string' ? item['status'] : undefined;
+  const itemType = item['type'];
+
+  if (itemType === 'mcp_tool_call') {
+    const server = (item['server'] as string) ?? (item['server_name'] as string) ?? '';
+    const toolName = (item['tool'] as string) ?? (item['tool_name'] as string) ?? '';
+    const args = item['arguments'] as unknown;
+    const result = item['result'] as unknown;
+    const errorField = item['error'];
+    // Arguments: pre-stringified or an object, bounded either way OUTSIDE the
+    // ternary (inside it, the string branch once went out unbounded and a
+    // 1.8 MB payload tore the connection down). The text bound is in raw
+    // bytes, the ceiling the consumer measures.
+    const argsContent = typeof args === 'string' ? boundArgumentText(args) : boundArguments(args ?? {});
+    // Error: a string, or an object that templated as "[object Object]".
+    const errorMsg = typeof errorField === 'string'
+      ? errorField
+      : errorField != null
+        ? safeStringify(errorField, '"unserialisable error"')
+        : undefined;
+    // `failed` is Codex's word, `error` an older build's; reading only `error`
+    // reported a failed call without an `error` field as a success.
+    const failed = status === 'failed' || status === 'error' || errorMsg !== undefined;
+    const succeeded = status === 'completed' && errorMsg === undefined;
+    return {
+      name: server !== '' ? `mcp__${server}__${toolName}` : toolName,
+      args: argsContent,
+      result: failed
+        ? `Error: ${errorMsg ?? 'tool call failed'}`
+        // An image the tool returned (tool_resolve.content) is described, not
+        // forwarded: the echo goes to the server (withoutBinaryParts).
+        : (typeof result === 'string' ? result : safeStringify(withoutBinaryParts(result ?? null), 'null')),
+      failed: failed || succeeded ? failed : undefined,
+    };
+  }
+
+  if (itemType === 'command_execution') {
+    const command = typeof item['command'] === 'string' ? item['command'] : '';
+    const output = typeof item['aggregated_output'] === 'string' ? item['aggregated_output'] : '';
+    const exitCode = typeof item['exit_code'] === 'number' ? item['exit_code'] : null;
+    const failed = status === 'failed' || status === 'declined' || (exitCode !== null && exitCode !== 0);
+    const succeeded = status === 'completed' && (exitCode === null || exitCode === 0);
+    return {
+      // Named as Claude's shell tool is, so a consumer that titles a shell
+      // call ("Ran ...") does so for Codex too.
+      name: 'Bash',
+      args: boundArguments({ command }),
+      result: failed && output === ''
+        ? `Error: ${status === 'declined' ? 'the command was not allowed' : `the command failed${exitCode !== null ? ` (exit ${exitCode})` : ''}`}`
+        : output,
+      failed: failed || succeeded ? failed : undefined,
+    };
+  }
+
+  if (itemType === 'file_change') {
+    const changes = Array.isArray(item['changes']) ? item['changes'] as Array<Record<string, unknown>> : [];
+    const lines = changes.map((c) => `${String(c['kind'] ?? 'update')} ${String(c['path'] ?? '')}`);
+    const first = changes[0]?.['path'];
+    return {
+      name: 'apply_patch',
+      args: boundArguments({ ...(typeof first === 'string' ? { path: first } : {}), changes }),
+      result: status === 'failed' ? `Error: the change was not applied\n${lines.join('\n')}` : lines.join('\n'),
+      failed: status === 'failed' ? true : status === 'completed' ? false : undefined,
+    };
+  }
+
+  if (itemType === 'web_search') {
+    const query = typeof item['query'] === 'string' ? item['query'] : '';
+    return { name: 'WebSearch', args: boundArguments({ query }), result: '', failed: undefined };
+  }
+
+  return null;
+}
+
+/**
+ * The error code for a fatal Codex error. A spent allowance is `rate_limited`
+ * (PROTOCOL.md, error codes), so a consumer can tell "come back later or top
+ * up" from a fault; the message stays Codex's own words, which say which.
+ * Seen on Codex 0.177.3: "Your workspace is out of credits. Ask your workspace
+ * owner to refill in order to continue." and "You've hit your usage limit".
+ * Narrow on purpose: a local failure that merely mentions a quota (a full
+ * disk's "Disk quota exceeded") must stay a fault, not "try later".
+ * Everything else is classified as before (session_lost on a lost resume).
+ */
+export function codexErrorCode(
+  cliSessionId: string | null,
+  message: string,
+): 'rate_limited' | 'session_lost' | 'provider_error' {
+  if (/out of credits|hit your usage limit|usage limit (reached|exceeded)|rate limit(ed)? (reached|exceeded)|too many requests|insufficient_quota|status:? 429/i.test(message)) {
+    return 'rate_limited';
+  }
+  return resumeAwareErrorCode(cliSessionId, message);
+}
+
+/** Whether the file starts like a PNG, JPEG, GIF or WebP image. */
+export async function looksLikeImage(path: string): Promise<boolean> {
+  try {
+    const handle = await open(path, 'r');
+    try {
+      const head = Buffer.alloc(12);
+      const { bytesRead } = await handle.read(head, 0, 12, 0);
+      const b = head.subarray(0, bytesRead);
+      return (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+        || (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff)
+        || (b.length >= 6 && /^GIF8[79]a$/.test(b.subarray(0, 6).toString('latin1')))
+        || (b.length >= 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP');
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return false;
   }
 }

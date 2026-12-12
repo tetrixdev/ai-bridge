@@ -79,6 +79,12 @@ export interface ExecutionContext {
    */
   attachmentDir: string | null;
   /**
+   * The files this turn's attachments were saved as, with their declared type.
+   * Optional (absent means none): a CLI that takes images by flag (Codex's
+   * `--image`) hands the images over as images rather than as paths only.
+   */
+  attachments?: ReadonlyArray<{ path: string; mimeType: string }>;
+  /**
    * Environment entries this turn's CLI is spawned with, over the bridge's
    * inherited environment. `null` values unset a key — see buildSpawnEnv().
    *

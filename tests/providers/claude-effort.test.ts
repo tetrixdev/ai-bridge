@@ -138,8 +138,8 @@ describe('claude --effort', () => {
     expect(strip(withNull)).toEqual(strip(without));
   });
 
-  it('is ignored by Codex and Gemini', async () => {
-    expect((await launch(CodexAdapter, { effort: 'high' })).join(' ')).not.toContain('effort');
+  it('is passed to Codex as model_reasoning_effort, and ignored by Gemini', async () => {
+    expect(await launch(CodexAdapter, { effort: 'high' })).toContain('model_reasoning_effort=high');
     expect((await launch(GeminiAdapter, { effort: 'high' })).join(' ')).not.toContain('effort');
   });
 });

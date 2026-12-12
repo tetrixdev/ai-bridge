@@ -749,7 +749,7 @@ A server can add text to the system prompt of every subagent Claude starts in a 
 
 ## Thinking level per request
 
-A server can pick Claude's thinking level for a turn with `options.effort` on `ai_request`: one of `low`, `medium`, `high`, `xhigh`, `max`, passed as `--effort <level>` on fresh and resumed turns. Any other value is ignored (logged at debug) and the turn runs at the CLI's default; no value changes nothing. The bridge lists the levels in `hello.effort_levels`. Codex and Gemini ignore it. Since 0.32.0; `xhigh` needs Claude Code 2.1.111+. Details in [PROTOCOL.md](PROTOCOL.md#additive-option-effort--the-claude-thinking-level).
+A server can pick Claude's thinking level for a turn with `options.effort` on `ai_request`: one of `low`, `medium`, `high`, `xhigh`, `max`, passed as `--effort <level>` on fresh and resumed turns. Any other value is ignored (logged at debug) and the turn runs at the CLI's default; no value changes nothing. The bridge lists the levels in `hello.effort_levels`. Codex takes the same levels as `-c model_reasoning_effort=<level>` (since the release after 0.48.0); Gemini ignores it. Since 0.32.0; `xhigh` needs Claude Code 2.1.111+. Details in [PROTOCOL.md](PROTOCOL.md#additive-option-effort--the-claude-thinking-level).
 
 ## MCP servers of your own (MCP Apps)
 
@@ -797,7 +797,9 @@ The bridge auto-detects which CLIs are installed on startup.
 
 **Server-defined tools** registered by the web application are exposed to every provider through a small MCP server the bridge runs on loopback, with a per-spawn bearer token; a tool call travels back over the WebSocket for the server to resolve. (Earlier versions injected Bash wrapper scripts onto the CLI's `PATH`. That mechanism is gone — the bridge no longer modifies `PATH` at all.)
 
-Codex's own sandbox is set by the isolation posture and not by whether tools are present: `isolated` leaves it at its read-only default, `workspace` sets `workspace-write`, and `native` sets `danger-full-access`. See [Working in a repository](#working-in-a-repository).
+**Codex** runs on `codex exec --json` (verified on Codex CLI 0.177.3). The prompt goes in on stdin, so a long system prompt and history cannot fail the spawn; no model is named unless the server names one, so the CLI's own default runs; image attachments are handed over with `--image`; Codex's own shell commands, file changes and web searches reach the server as tool calls (`Bash`, `apply_patch`, `WebSearch`); a spent allowance or out-of-credits error comes back as `rate_limited`; a resumed turn is started without `--cd`, which `codex exec resume` refuses; and `usage_request` is answered from `codex app-server`. Text arrives per message, not token by token: `codex exec` does not stream deltas.
+
+Codex's own sandbox is set by the isolation posture and not by whether tools are present: `isolated` sets it to `read-only` explicitly (so the operator's own `~/.codex/config.toml` cannot widen it), `workspace` sets `workspace-write`, and `native` sets `danger-full-access`. See [Working in a repository](#working-in-a-repository).
 
 ## Test Mode
 

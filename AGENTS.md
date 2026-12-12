@@ -114,6 +114,7 @@ Node 22 or newer (CI runs 22 and 24).
 - 0024 The addendum tells agents (main and helpers) to keep background output visible: real silence bound, `pipefail` with any `tee`, no foreground advice.
 - 0025 A background command's output growth is sent to the server as a `task` event, phase `output`, at most once a minute at the default bound.
 - 0026 Releases publish to npm by trusted publishing (OIDC, npm 11, no `NPM_TOKEN`); the trusted publisher on npmjs.com names `ci.yml`.
+- 0027 Codex turns run on `codex exec --json` with the prompt on stdin; only `usage_request` asks `codex app-server`.
 
 Full records and status: [docs/decisions/README.md](docs/decisions/README.md).
 Before changing what one covers, read it; if your change contradicts an

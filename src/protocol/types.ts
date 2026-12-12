@@ -356,7 +356,7 @@ export interface HelloMessage {
   turn_isolation?: number;
   /**
    * The values `options.effort` takes: `["low","medium","high","xhigh","max"]`,
-   * passed to Claude as `--effort <level>`. Claude only; Codex and Gemini ignore
+   * passed to Claude as `--effort <level>`, to Codex as `model_reasoning_effort`; Gemini ignores
    * the option. Absent from a bridge that predates it, which drops the option
    * and runs the turn at the CLI's default.
    */
@@ -1138,8 +1138,9 @@ export interface AiRequestOptions {
   accepts_input?: boolean | null;
   /**
    * Thinking level for the turn: one of `hello.effort_levels`, passed to Claude
-   * as `--effort <level>`. Any other value is ignored (the turn still runs, at
-   * the CLI's default). Claude only.
+   * as `--effort <level>`, to Codex as `-c model_reasoning_effort=<level>` (a
+   * level the model does not list is dropped). Any other value is ignored (the
+   * turn still runs, at the CLI's default). Gemini ignores it.
    */
   effort?: string | null;
   /**
