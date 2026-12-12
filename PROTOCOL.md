@@ -400,7 +400,7 @@ A `session_lost` re-issue whose `ai_request` carries `first_seq` is numbered on 
 { "type": "hello", "...": "...", "effort_levels": ["low", "medium", "high", "xhigh", "max"] }
 ```
 
-Since ai-bridge 0.32.0. The values this bridge takes for [`options.effort`](#additive-option-effort--the-claude-thinking-level), the Claude thinking level. Sent whichever providers are detected; Codex and Gemini ignore the option. Absent from a bridge that predates it, which drops the option and runs every turn at the CLI's default: a server that lets a person pick a level says it was not applied rather than implying it was.
+Since ai-bridge 0.32.0. The values this bridge takes for [`options.effort`](#additive-option-effort--the-claude-thinking-level), the thinking level. Sent whichever providers are detected; Claude takes it, Codex too since the release after 0.48.0, Gemini ignores the option. Absent from a bridge that predates it, which drops the option and runs every turn at the CLI's default: a server that lets a person pick a level says it was not applied rather than implying it was.
 
 #### Additive field: `thinking_displays`
 
@@ -924,7 +924,9 @@ One request, one reply, correlated by `id`, exactly like `local_call` / `local_r
   which one is answering a given conversation. Without it the bridge answers only when the
   choice is unambiguous (exactly one CLI installed) and otherwise replies `unsupported`,
   because reporting one CLI's subscription while another is answering the conversation is
-  worse than reporting nothing: the number looks right.
+  worse than reporting nothing: the number looks right. Claude and Codex (since the release
+  after 0.48.0: asked of `codex app-server`, `account/rateLimits/read`, from the CLI's own
+  sign-in) report one; any other CLI is answered `unsupported`.
 
 ### Bridge → Server: `usage_result`
 
@@ -1086,7 +1088,9 @@ It is still one process per turn: the process ends when the turn does. There is 
 
 Since ai-bridge 0.32.0. Claude only. One of `hello.effort_levels` — `low`, `medium`, `high`, `xhigh`, `max` — and the bridge starts the CLI with `--effort <level>`, on a fresh turn and on a resumed one alike (like `--model`, it is per invocation, so a server sends it on every turn it wants it for). Verified on Claude Code 2.1.287, also together with `--resume`. `--effort` itself is older; `xhigh` needs Claude Code 2.1.111+; on models without `xhigh` the CLI falls back to `high`.
 
-Any other value is **ignored**, logged at debug: the turn runs exactly as if the option were absent, at the CLI's default level, and nothing is reported to the server. Absent, `null` or `""` means today's behaviour exactly — no flag. Codex and Gemini ignore the option, and so does a bridge without `hello.effort_levels`.
+Any other value is **ignored**, logged at debug: the turn runs exactly as if the option were absent, at the CLI's default level, and nothing is reported to the server. Absent, `null` or `""` means today's behaviour exactly — no flag. Gemini ignores the option, and so does a bridge without `hello.effort_levels`.
+
+**Codex** (since the release after 0.48.0) takes the same levels, as `-c model_reasoning_effort=<level>`, on fresh and resumed turns. A level the named model does not list in Codex's `models_cache.json` (`supported_reasoning_levels`) is ignored the same way; with no model named, it is passed as asked. Verified on Codex CLI 0.177.3, whose gpt-6.3-astra lists all five (and `ultra` and `persistent`, which the bridge does not pass).
 
 #### Additive option: `web_search` — Claude's built-in web search
 
@@ -2850,7 +2854,7 @@ The server also tracks heartbeats. If no `ping` is received for 2x the heartbeat
 | `request_timeout_exceeded` | Turn ran past the `request_timeout` wall clock; carries `limit_seconds` | Server notifies user, can retry |
 | `bridge_disconnected` | WebSocket connection lost | Auto-reconnect with backoff |
 | `tool_error` | Tool execution failed | CLI handles gracefully in response |
-| `rate_limited` | CLI provider rate limit hit | Exponential backoff, notify user |
+| `rate_limited` | CLI provider rate limit hit, or its allowance or credits are spent (Codex: "Your workspace is out of credits…", "You've hit your usage limit"); the message is the CLI's own words | Exponential backoff, notify user. Terminal: `done` follows |
 | `provider_warning` | Non-fatal provider warning (e.g. content policy notice). The request continues; the message is informational | Surface to user as informational notice |
 | `invalid_request` | Malformed request from server | Log and respond with error |
 | `working_dir_not_allowed` | The `working_dir` is not inside a root the operator permitted with `--allow-dir` (or none were permitted). Also emitted on a turn that named NOTHING, when the directory its CLI session is remembered in has since been revoked | Operator restarts the bridge with `--allow-dir`, or the server offers only the `workspaces` from `hello`. Terminal: `done` follows |

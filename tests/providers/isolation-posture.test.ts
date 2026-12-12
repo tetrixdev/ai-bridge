@@ -35,6 +35,7 @@ interface Launch {
   command: string;
   args: string[];
   cwd?: string;
+  stdin?: string;
 }
 
 /**
@@ -64,6 +65,7 @@ async function launch(
       recorded.command = command;
       recorded.args = args;
       recorded.cwd = cwd;
+      recorded.stdin = stdinInput;
       return spawn(process.execPath, ['-e', ''], {
         env,
         cwd,
@@ -262,9 +264,11 @@ describe('codex', () => {
     expect(hasConfig(args, 'sandbox_mode=danger-full-access')).toBe(true);
   });
 
-  it('puts the prompt last, after every flag', async () => {
-    const { args } = await launch(CodexAdapter, 'workspace');
-    expect(args[args.length - 1]).toContain('do the thing');
+  it('reads the prompt from stdin, named last, after every flag', async () => {
+    // As an argument, a prompt over 128 KB fails the spawn with E2BIG.
+    const { args, stdin } = await launch(CodexAdapter, 'workspace');
+    expect(args.slice(-2)).toEqual(['--', '-']);
+    expect(stdin).toContain('do the thing');
   });
 });
 

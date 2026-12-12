@@ -17,6 +17,10 @@ import type { ProviderAdapter } from '../../src/providers/base.js';
 import type { BridgeToServerMessage, UsageResultMessage } from '../../src/protocol/types.js';
 import { readClaudeUsage } from '../../src/providers/usage.js';
 
+// Never the real `codex app-server`: it would ask OpenAI with the developer's own sign-in.
+const codexUsage = vi.hoisted(() => vi.fn());
+vi.mock('../../src/providers/codex-usage.js', () => ({ readCodexUsage: codexUsage }));
+
 /** A bridge with its socket replaced by a list, so the real dispatch runs. */
 function harness(providers: string[] = ['claude']) {
   const bridge = new Bridge({
@@ -108,9 +112,20 @@ describe('usage_request wiring', () => {
     expect(JSON.stringify(answer)).not.toMatch(/accessToken|Bearer|sk-ant|ghp_/i);
   });
 
-  it('refuses to report when the CLI asked about is not Claude', async () => {
+  it('asks Codex, not Claude, when the CLI asked about is Codex', async () => {
+    codexUsage.mockResolvedValueOnce({ ok: true, limits: [{ label: 'Current session', percent: 99 }] });
     const h = harness(['codex']);
     h.deliver('req-codex', 'codex');
+
+    const answer = await h.answer();
+
+    expect(answer).toMatchObject({ ok: true, limits: [{ label: 'Current session', percent: 99 }] });
+    expect(codexUsage).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses to report for a CLI without an allowance to read', async () => {
+    const h = harness(['gemini']);
+    h.deliver('req-gemini', 'gemini');
 
     const answer = await h.answer();
 

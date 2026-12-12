@@ -196,7 +196,9 @@ describe('non-claude providers ignore subagent_prompt', () => {
   it('codex does not pass it on', async () => {
     noteDetectedClaudeVersion('2.1.283');
     const { args, stdin } = await launch(CodexAdapter, TEXT);
-    expect(args.join(' ')).not.toContain('subagent');
+    // Without the working directory, whose temporary name says "subagent" and
+    // which goes in as `--cd` wherever codex is installed.
+    expect(args.filter((a) => a !== workingDir).join(' ')).not.toContain('subagent');
     expect(args.join(' ')).not.toContain('BANANA');
     expect(stdin ?? '').not.toContain('BANANA');
   });

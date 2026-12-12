@@ -18,6 +18,19 @@ node tests/manual/e2e.mjs --with-cli # also the turns that spend tokens
 `--with-cli` requires `claude` on PATH and authenticated. Expect a handful of
 short turns.
 
+The Codex provider has its own script (shared pieces in `harness.mjs`):
+
+```bash
+node tests/manual/codex.mjs            # hello, models, usage, a 200 KB prompt
+node tests/manual/codex.mjs --with-cli # plain turn, resume, no model, effort,
+                                       # server tool, image attachment, tool image,
+                                       # shell in a workspace, cancel
+CODEX_E2E_MODEL=gpt-6.2-sol node tests/manual/codex.mjs --with-cli
+```
+
+It needs `codex` on PATH and signed in. A turn Codex refuses for a spent
+allowance (`rate_limited`) is reported as SKIP, not as a failure.
+
 ## What they cover
 
 Each check maps to a line in the "How to prove it works" list the feature was
