@@ -97,6 +97,13 @@ interface UpstreamCommon {
    * tools/list_changed; otherwise 5000 to 86400000.
    */
   tools_refresh_ms?: number;
+  /**
+   * Redact literal `env`/`headers` values too, not only resolved references.
+   * Set for servers imported from Claude Code's own configuration
+   * (`--mcp-from-claude`), whose literals may be credentials; never read from
+   * an upstreams file, which refuses a literal credential instead.
+   */
+  redact_literals?: boolean;
 }
 
 export type UpstreamConfig =
@@ -148,6 +155,58 @@ const NAME = /^[a-z0-9_-]{1,32}$/i;
 const SECRET_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'api-key']);
 /** Environment names that look like a credential. */
 const SECRET_ENV = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL)/i;
+
+/**
+ * With `redact_literals`, a literal value at least this long is redacted
+ * whatever its name: a credential under a plain name ("KEY", "X-Auth") is
+ * still hidden, while "1" or "metric" do not blank out every answer.
+ */
+const LITERAL_REDACT_MIN = 8;
+
+/**
+ * Credentials an imported entry may carry outside `env` and `headers`: the value
+ * in `args` after a credential-looking flag (`--api-key X`, `--token=X`), in a
+ * `NAME=VALUE` or `Header: value` arg under a credential-looking name, and in a
+ * url every query value of 8+ characters (4+ under a credential-looking name)
+ * and every path segment of 16+ (`/mcp/<token>/sse`).
+ */
+function literalElsewhere(server: string, cfg: UpstreamConfig): Redaction[] {
+  const out: Redaction[] = [];
+  const add = (where: string, value: string): void => {
+    // The bare token too, when a value carries an auth scheme.
+    const bare = /^(?:bearer|basic|token)\s+(\S.*)$/i.exec(value)?.[1];
+    out.push({ name: `${server}.${where}`, value: bare ?? value });
+  };
+  const secretFlag = (flag: string): boolean => isSecretName('env', flag.replace(/^-+/, '').replace(/-/g, '_'));
+  if ('command' in cfg) {
+    const args = cfg.args ?? [];
+    args.forEach((a, i) => {
+      const flagEq = /^(--?[^=\s]+)=(.+)$/.exec(a);
+      const envEq = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(a); // docker -e NAME=VALUE
+      const header = /^([A-Za-z0-9-]+):\s*(\S.*)$/.exec(a); // --header "Authorization: Bearer x"
+      if (flagEq) { if (secretFlag(flagEq[1]!)) add('args', flagEq[2]!); }
+      else if (envEq) { if (isSecretName('env', envEq[1]!)) add('args', envEq[2]!); }
+      else if (header) { if (isSecretName('header', header[1]!)) add('args', header[2]!); }
+      else if (/^--?[^=\s]+$/.test(a) && secretFlag(a)) {
+        // A flag that takes no value (`--use-api-key --stdio`) names nothing.
+        const next = args[i + 1];
+        if (next !== undefined && !next.startsWith('-')) add('args', next);
+      }
+    });
+  } else {
+    let url: URL | null = null;
+    try { url = new URL(cfg.url); } catch { /* checked at import */ }
+    if (url) {
+      // A short query value only under a credential-looking name: "?transport=http"
+      // must not redact every "http" in every answer.
+      for (const [k, v] of url.searchParams) {
+        if (v.length >= LITERAL_REDACT_MIN || (v.length >= 4 && isSecretName('header', k))) add('url', v);
+      }
+      for (const seg of url.pathname.split('/')) if (seg.length >= 16) add('url', seg);
+    }
+  }
+  return out;
+}
 
 function isSecretName(kind: 'header' | 'env', name: string): boolean {
   return kind === 'header' ? SECRET_HEADERS.has(name.toLowerCase()) || /token|secret|api[-_]?key/i.test(name) : SECRET_ENV.test(name);
@@ -336,11 +395,24 @@ function answeredByServer(err: unknown): boolean {
   return err instanceof McpError && err.code !== ErrorCode.ConnectionClosed && err.code !== ErrorCode.RequestTimeout;
 }
 
+/**
+ * Redact every string VALUE in a result, walking it, never its JSON text: a
+ * redacted value that happens to equal a key ("content") or a literal (true,
+ * 30000000) would otherwise rewrite the structure and empty or break the result.
+ */
 function scrubDeep<T>(value: T, secrets: Redaction[]): T {
   if (secrets.length === 0 || value === undefined) return value;
-  const text = JSON.stringify(value);
-  const clean = scrub(text, secrets.map((s) => ({ name: s.name, value: JSON.stringify(s.value).slice(1, -1) })));
-  return clean === text ? value : JSON.parse(clean) as T;
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return scrub(v, secrets);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = walk(x); // keys kept: a redacted word equal to a key ("content") would drop the field
+      return out;
+    }
+    return v;
+  };
+  return walk(value) as T;
 }
 
 // ---------------------------------------------------------------------------
@@ -431,7 +503,9 @@ export class UpstreamHub {
         if (!options.oauthDir) throw new Error(`MCP upstream "${name}": an OAuth upstream needs a data directory`);
         oauth = new UpstreamOAuth(name, cfg.url, cfg.oauth ?? {}, new OAuthStore(options.oauthDir));
       }
-      const refs = Object.values(('url' in cfg ? cfg.headers : cfg.env) ?? {}).some((v) => typeof v !== 'string');
+      const values = Object.values(('url' in cfg ? cfg.headers : cfg.env) ?? {});
+      // An imported server's literals may be credentials (redact_literals): say it has some.
+      const refs = values.some((v) => typeof v !== 'string') || (cfg.redact_literals === true && values.some((v) => v !== ''));
       this.conns.set(name, {
         name, cfg, client: null, connecting: null, tools: [], resourceUi: null,
         secrets: [], failures: 0, retryTimer: null, lastError: null,
@@ -472,7 +546,15 @@ export class UpstreamHub {
       if (!m) return undefined;
       const out: Record<string, string> = {};
       for (const [k, v] of Object.entries(m)) {
-        if (typeof v === 'string') { out[k] = v; continue; }
+        if (typeof v === 'string') {
+          out[k] = v;
+          if (c.cfg.redact_literals && v !== '' && (isSecretName(kind, k) || v.length >= LITERAL_REDACT_MIN)) {
+            // The bare token too: an error that echoes only it must not get through.
+            const bare = /^(?:bearer|basic|token)\s+(\S.*)$/i.exec(v)?.[1];
+            secrets.push({ name: `${c.name}.${k}`, value: bare ?? v });
+          }
+          continue;
+        }
         let value: string;
         try { value = await this.resolveSecret(v); } catch (err) {
           throw new UpstreamError('unavailable', `${kind} ${k}: ${err instanceof Error ? err.message : String(err)}`);
@@ -486,6 +568,7 @@ export class UpstreamHub {
     };
     const env = 'command' in c.cfg ? await resolveMap('env', c.cfg.env) : undefined;
     const headers = 'url' in c.cfg ? await resolveMap('header', c.cfg.headers) : undefined;
+    if (c.cfg.redact_literals) secrets.push(...literalElsewhere(c.name, c.cfg));
     c.secrets = secrets;
     return { ...(env ? { env } : {}), ...(headers ? { headers } : {}) };
   }

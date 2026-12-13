@@ -36,7 +36,7 @@ Node 22 or newer (CI runs 22 and 24).
   line, error or `aib secret` command prints one. Never log full request or
   response payloads by default. Decisions 0004, 0010, 0020.
 - **The server cannot widen what the operator allowed.** `--allow-dir`,
-  `--allow-native`, `--allow-web-search`, `--local-tools`, `--machine-secrets` and `--mcp-upstreams`
+  `--allow-native`, `--allow-web-search`, `--local-tools`, `--machine-secrets`, `--mcp-upstreams` and `--mcp-from-claude`
   are operator choices; no frame or field turns one on. A request outside them is refused, or falls
   back to `isolated` with a log line. Decisions 0004, 0006.
 - **Refuse, do not silently correct or fall back.** A path, value or call the
@@ -115,6 +115,7 @@ Node 22 or newer (CI runs 22 and 24).
 - 0025 A background command's output growth is sent to the server as a `task` event, phase `output`, at most once a minute at the default bound.
 - 0026 Releases publish to npm by trusted publishing (OIDC, npm 11, no `NPM_TOKEN`); the trusted publisher on npmjs.com names `ci.yml`.
 - 0027 Codex turns run on `codex exec --json` with the prompt on stdin; only `usage_request` asks `codex app-server`.
+- 0028 `--mcp-from-claude`: Claude Code's user-scope MCP servers join the upstreams, per bridge, off unless the operator opts in.
 
 Full records and status: [docs/decisions/README.md](docs/decisions/README.md).
 Before changing what one covers, read it; if your change contradicts an

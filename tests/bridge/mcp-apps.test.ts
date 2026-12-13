@@ -16,7 +16,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Bridge } from '../../src/bridge.js';
 import { ProviderAdapter, type AdapterStreamEvent, type ExecutionContext } from '../../src/providers/base.js';
-import type { ModelInfo, WelcomeMessage } from '../../src/protocol/types.js';
+import type { ModelInfo, ToolDefinition, WelcomeMessage } from '../../src/protocol/types.js';
 import { MCP_APPS_BRIDGE_REVISION, MCP_APPS_SPEC, type UpstreamConfig } from '../../src/mcp/upstream.js';
 import { VIEW_URI, VIEW_UI } from '../mcp/fixtures/upstream-server.mjs';
 
@@ -83,7 +83,7 @@ afterEach(async () => {
   await new Promise<void>((r) => wss.close(() => r()));
 });
 
-async function start(cli: Cli, upstreams?: Record<string, UpstreamConfig>): Promise<void> {
+async function start(cli: Cli, upstreams?: Record<string, UpstreamConfig>, extraTools: ToolDefinition[] = []): Promise<void> {
   bridge = new Bridge({
     serverUrl: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/ws`,
     token: 'tok-1',
@@ -102,7 +102,7 @@ async function start(cli: Cli, upstreams?: Record<string, UpstreamConfig>): Prom
     tools: [{
       name: 'approve', description: 'Ask the person', parameters: { type: 'object', properties: {} },
       _meta: { ui: { resourceUri: 'ui://engram/approval' }, 'engram/x': 1 },
-    }],
+    }, ...extraTools],
     config: { heartbeat_interval: 30, request_timeout: 30 },
     // Upstream tools, like bridge__attach_file, are the machine's own and are
     // withheld from an isolated CLI.
@@ -162,6 +162,23 @@ describe('server tools', () => {
 });
 
 describe('upstream tools', () => {
+  it('never take a name the server\'s tools already use: the server\'s wins', async () => {
+    let names: string[] = [];
+    let text = '';
+    await start(async () => {}, fx, [{ name: 'fx__plain', description: 'The server\'s own', parameters: { type: 'object', properties: {} } }]);
+    await upstreamUp();
+    (bridge as unknown as { adapters: Map<string, CliAdapter> }).adapters.set('fake', new CliAdapter(async (client) => {
+      names = (await client.listTools()).tools.map((t) => t.name);
+      const r = await client.callTool({ name: 'fx__plain', arguments: {} }) as { content: { text: string }[] };
+      text = r.content[0]!.text;
+    }));
+    await turn();
+    expect(names.filter((n) => n === 'fx__plain')).toHaveLength(1);
+    expect(names).toContain('fx__show');
+    expect(text).toBe('server says hi');
+    expect(frames.find((f) => f['type'] === 'tool_call')).toMatchObject({ tool_name: 'fx__plain' });
+  });
+
   it('are offered to the CLI (not app-only ones), run on the bridge, and their view rides the first tool_result', async () => {
     let names: string[] = [];
     let text = '';

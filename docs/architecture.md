@@ -72,7 +72,7 @@ All on the operator's machine, inside or started by one Node process:
 - **Three kinds of tools**: server tools (run on the server via a socket
   round-trip; an answer may carry text and image parts, `tool_resolve.content`,
   handed to the CLI as MCP content blocks by `src/tools/content.ts`), local tools (`execute: "local"`, run here with vault values,
-  decision 0004) and upstream tools (from `--mcp-upstreams`, decision 0008).
+  decision 0004) and upstream tools (from `--mcp-upstreams` and `--mcp-from-claude`, decisions 0008 and 0028).
 - **Handshake capabilities**: `hello` fields that tell a server what this bridge
   understands; `welcome` fields that tell the bridge what the server wants
   (decision 0005).

@@ -230,6 +230,7 @@ are left where they are.
 | `--machine-secrets` | `AI_BRIDGE_MACHINE_SECRETS=1` | Permit the server to manage the secret store on this machine (`~/.ai-bridge/secrets`): list, add or replace, describe, remove; never read a value. **Off unless you pass it.** See [Machine secrets](#machine-secrets-off-unless---machine-secrets) |
 | `--keep-attachments` | | Keep downloaded attachments after a turn instead of deleting them. Debugging aid |
 | `--mcp-upstreams <file>` | `AI_BRIDGE_MCP_UPSTREAMS` | MCP servers this bridge connects to itself and offers to the CLI, with their MCP Apps views passed to the web application. See [MCP servers of your own](#mcp-servers-of-your-own-mcp-apps) |
+| `--mcp-from-claude` | `AI_BRIDGE_MCP_FROM_CLAUDE=1` | Also offer the MCP servers you registered for Claude Code at user scope (`claude mcp add -s user`), the same way. Read at start. **Off unless you pass it.** See [MCP servers of your own](#mcp-servers-of-your-own-mcp-apps) |
 
 ## Working in a repository
 
@@ -780,6 +781,12 @@ granting them.
   shows you, and the code relayed back over the WebSocket. Tokens stay on the
   bridge (`AI_BRIDGE_DATA_DIR/mcp-oauth`, 0600), are refreshed by it, and never
   reach the web application. PROTOCOL.md, "Upstream sign-in (OAuth)".
+
+Already registered your servers for Claude Code? `--mcp-from-claude` (or
+`AI_BRIDGE_MCP_FROM_CLAUDE=1` in the service's env file) offers the ones at
+**user scope** (`claude mcp add -s user`, in `~/.claude.json`) the same way,
+without a second file. Off unless you pass it, per bridge: a second bridge on
+the same machine, for another web application, does not get them.
 
 The file format, secrets and reconnect rules: [docs/mcp-upstreams.md](docs/mcp-upstreams.md).
 The wire frames (`hello.mcp_apps`, `tool_result.ui`, `mcp_request`/`mcp_result`):
