@@ -157,7 +157,7 @@ describe('an imported server in the hub, its other literals', () => {
     const p = configFile({
       mcpServers: {
         fx: {
-          type: 'stdio', command: process.execPath, args: [FIXTURE, '--stdio', '--api-key', 'sk-arg-secret-1', '--token=tk-inline-2'],
+          type: 'stdio', command: process.execPath, args: [FIXTURE, '--stdio', '--api-key', 'sk-arg-secret-1', '--token=tk-inline-2', '-e', 'GH_TOKEN=ghp-env-arg-3', '--header', 'Authorization: Bearer hdr-arg-tok-4', '--use-api-key', '--verbose', 'LOG_LEVEL=info'],
           env: { FX_TOKEN_KIND: 'content', FX_SECRET_FLAG: 'true' },
         },
       },
@@ -169,6 +169,10 @@ describe('an imported server in the hub, its other literals', () => {
     expect((await hub.callFromModel('fx__echo_env', { name: 'FX_TOKEN_KIND' })).text).toBe('value=[redacted: fx.FX_TOKEN_KIND]');
     expect((await hub.callFromModel('fx__show', { x: 'sk-arg-secret-1' })).text).toBe('shown [redacted: fx.args]');
     expect((await hub.callFromModel('fx__show', { x: 'tk-inline-2' })).text).toBe('shown [redacted: fx.args]');
+    expect((await hub.callFromModel('fx__show', { x: 'ghp-env-arg-3' })).text).toBe('shown [redacted: fx.args]');
+    expect((await hub.callFromModel('fx__show', { x: 'hdr-arg-tok-4' })).text).toBe('shown [redacted: fx.args]');
+    // A valueless credential-named flag does not redact the next flag; a plain NAME=VALUE stays.
+    expect((await hub.callFromModel('fx__show', { x: '--verbose info' })).text).toBe('shown --verbose info');
   });
 
   it('sends a literal header as written and redacts the bare token and url secrets', async () => {
@@ -193,7 +197,7 @@ describe('an imported server in the hub, its other literals', () => {
       const p = configFile({
         mcpServers: {
           web: {
-            type: 'http', url: `http://127.0.0.1:${port}/mcp/pathtoken0123456789?key=qv-secret`,
+            type: 'http', url: `http://127.0.0.1:${port}/mcp/pathtoken0123456789?key=qv-secret&transport=http`,
             headers: { Authorization: 'Bearer tok-literal-xyz' },
           },
         },
@@ -205,6 +209,8 @@ describe('an imported server in the hub, its other literals', () => {
       expect((await hub.callFromModel('web__show', { x: 'tok-literal-xyz' })).text).toBe('shown [redacted: web.Authorization]');
       expect((await hub.callFromModel('web__show', { x: 'qv-secret' })).text).toBe('shown [redacted: web.url]');
       expect((await hub.callFromModel('web__show', { x: 'pathtoken0123456789' })).text).toBe('shown [redacted: web.url]');
+      // A short query value under a plain name is not a secret: "http" stays readable.
+      expect((await hub.callFromModel('web__show', { x: 'https://x' })).text).toBe('shown https://x');
     } finally {
       await hub?.close();
       hub = null;

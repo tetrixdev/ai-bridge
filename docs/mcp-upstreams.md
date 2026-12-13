@@ -169,8 +169,11 @@ ai-bridge --server wss://... --allow-dir ~/work --mcp-from-claude
   `headers` value under a credential-looking name (4 characters or more, as all
   redaction) or of 8 characters or more (a `Bearer `/`Basic `/`Token ` prefix
   stripped, so the bare token is caught too); in `args`, the value after a
-  credential-looking flag (`--api-key X`, `--token=X`); in a url, every query
-  value and every path segment of 16 characters or more.
+  credential-looking flag (`--api-key X`, `--token=X`) and a `NAME=VALUE` or
+  `Header: value` arg under a credential-looking name; in a url, every query
+  value of 8 characters or more (4 under a credential-looking name) and every
+  path segment of 16 or more. A token passed as a bare positional argument is
+  not recognised. Redaction covers values, not the keys of a result.
 - **Left out, with a warning naming the server and why:** `sse` or another
   type the bridge does not speak; `${VAR}` expansion anywhere (Claude Code
   expands it from its own environment, which the bridge does not guess at); a

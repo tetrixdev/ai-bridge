@@ -165,26 +165,44 @@ const LITERAL_REDACT_MIN = 8;
 
 /**
  * Credentials an imported entry may carry outside `env` and `headers`: the value
- * after a credential-looking flag in `args` (`--api-key X`, `--token=X`), and in
- * a url every query value and every long path segment (`/mcp/<token>/sse`).
+ * in `args` after a credential-looking flag (`--api-key X`, `--token=X`), in a
+ * `NAME=VALUE` or `Header: value` arg under a credential-looking name, and in a
+ * url every query value of 8+ characters (4+ under a credential-looking name)
+ * and every path segment of 16+ (`/mcp/<token>/sse`).
  */
 function literalElsewhere(server: string, cfg: UpstreamConfig): Redaction[] {
   const out: Redaction[] = [];
+  const add = (where: string, value: string): void => {
+    // The bare token too, when a value carries an auth scheme.
+    const bare = /^(?:bearer|basic|token)\s+(\S.*)$/i.exec(value)?.[1];
+    out.push({ name: `${server}.${where}`, value: bare ?? value });
+  };
+  const secretFlag = (flag: string): boolean => isSecretName('env', flag.replace(/^-+/, '').replace(/-/g, '_'));
   if ('command' in cfg) {
     const args = cfg.args ?? [];
     args.forEach((a, i) => {
-      const eq = /^--?([^=\s]+)=(.+)$/.exec(a);
-      if (eq && isSecretName('env', eq[1]!.replace(/-/g, '_'))) out.push({ name: `${server}.args`, value: eq[2]! });
-      else if (/^--?[^=\s]+$/.test(a) && isSecretName('env', a.replace(/^-+/, '').replace(/-/g, '_')) && args[i + 1] !== undefined) {
-        out.push({ name: `${server}.args`, value: args[i + 1]! });
+      const flagEq = /^(--?[^=\s]+)=(.+)$/.exec(a);
+      const envEq = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(a); // docker -e NAME=VALUE
+      const header = /^([A-Za-z0-9-]+):\s*(\S.*)$/.exec(a); // --header "Authorization: Bearer x"
+      if (flagEq) { if (secretFlag(flagEq[1]!)) add('args', flagEq[2]!); }
+      else if (envEq) { if (isSecretName('env', envEq[1]!)) add('args', envEq[2]!); }
+      else if (header) { if (isSecretName('header', header[1]!)) add('args', header[2]!); }
+      else if (/^--?[^=\s]+$/.test(a) && secretFlag(a)) {
+        // A flag that takes no value (`--use-api-key --stdio`) names nothing.
+        const next = args[i + 1];
+        if (next !== undefined && !next.startsWith('-')) add('args', next);
       }
     });
   } else {
     let url: URL | null = null;
     try { url = new URL(cfg.url); } catch { /* checked at import */ }
     if (url) {
-      for (const [, v] of url.searchParams) if (v.length >= 4) out.push({ name: `${server}.url`, value: v });
-      for (const seg of url.pathname.split('/')) if (seg.length >= 16) out.push({ name: `${server}.url`, value: seg });
+      // A short query value only under a credential-looking name: "?transport=http"
+      // must not redact every "http" in every answer.
+      for (const [k, v] of url.searchParams) {
+        if (v.length >= LITERAL_REDACT_MIN || (v.length >= 4 && isSecretName('header', k))) add('url', v);
+      }
+      for (const seg of url.pathname.split('/')) if (seg.length >= 16) add('url', seg);
     }
   }
   return out;
@@ -389,7 +407,7 @@ function scrubDeep<T>(value: T, secrets: Redaction[]): T {
     if (Array.isArray(v)) return v.map(walk);
     if (v && typeof v === 'object') {
       const out: Record<string, unknown> = {};
-      for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = walk(x);
+      for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = walk(x); // keys kept: a redacted word equal to a key ("content") would drop the field
       return out;
     }
     return v;
