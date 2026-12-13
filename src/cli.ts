@@ -297,6 +297,7 @@ program
       opts.engram ??= fromFile.engram;
       opts.claudeEnv ??= fromFile.claudeEnv;
       if (fromFile.machineSecrets) opts.machineSecrets = true;
+      if (fromFile.mcpFromClaude) opts.mcpFromClaude = true;
       if (fromFile.allowDir && (!opts.allowDir || opts.allowDir.length === 0)) {
         opts.allowDir = [fromFile.allowDir];
       }
@@ -761,7 +762,8 @@ const installCommand = program
   .option('--claude-env <file>', 'A 0600 file holding CLAUDE_CODE_OAUTH_TOKEN=<token> (from `claude setup-token`) for the service to sign Claude in with. Kept on a reinstall that does not name it; pass "" to drop it.')
   .option('--no-self-update', 'Do not follow the version the server asks for; stay on the installed one until you change AI_BRIDGE_VERSION by hand')
   .option('--allow-web-search', 'Pass --allow-web-search to the service (see the main options)', false)
-  .option('--machine-secrets', 'Record AI_BRIDGE_MACHINE_SECRETS=1 for the service, so the server may manage the secret store on this machine (see the main options). Given again on every install, or machine secrets are off.', false);
+  .option('--machine-secrets', 'Record AI_BRIDGE_MACHINE_SECRETS=1 for the service, so the server may manage the secret store on this machine (see the main options). Given again on every install, or machine secrets are off.', false)
+  .option('--mcp-from-claude', 'Record AI_BRIDGE_MCP_FROM_CLAUDE=1 for the service, so turns get the MCP servers you registered for Claude Code at user scope (see the main options). Given again on every install, or it is off.', false);
 // The same attachment settings as a direct run, recorded in the service's env
 // file. Left out, a reinstall keeps whatever the install it replaces had.
 for (const option of ATTACHMENT_OPTIONS) {
@@ -771,7 +773,7 @@ installCommand
   .action((opts: {
     server: string; token: string; allowDir?: string; name?: string; force: boolean;
     allowNative: boolean; localTools: boolean; selfUpdate: boolean; engram?: string; claudeEnv?: string;
-    allowWebSearch: boolean; machineSecrets: boolean;
+    allowWebSearch: boolean; machineSecrets: boolean; mcpFromClaude: boolean;
   } & AttachmentOptionValues) => {
     try {
       validateAttachmentOptions(opts);
@@ -784,7 +786,7 @@ installCommand
       }
       const { name, replaced } = installBridge({
         server: opts.server, token: opts.token, allowDir: opts.allowDir,
-        name: opts.name, force: opts.force, settings, engram, claudeEnv, machineSecrets: opts.machineSecrets,
+        name: opts.name, force: opts.force, settings, engram, claudeEnv, machineSecrets: opts.machineSecrets, mcpFromClaude: opts.mcpFromClaude,
         flags: [
           ...(opts.allowNative ? ['--allow-native'] : []),
           ...(opts.localTools ? ['--local-tools'] : []),
@@ -811,6 +813,7 @@ installCommand
       console.log(opts.machineSecrets
         ? `\nMachine secrets: on (${defaultSecretsDir()}). The server may list, add, replace, describe and remove secrets there, never read one.`
         : '\nMachine secrets: off (no --machine-secrets).');
+      if (opts.mcpFromClaude) console.log(`\nYour Claude Code MCP servers (user scope, ${claudeConfigPath()}): offered to turns. Restart the service after adding one.`);
       // A user service stops when you log out, which on a machine reached over
       // SSH means it stops the moment you disconnect.
       if (process.platform === 'linux') {
@@ -1028,6 +1031,7 @@ program
       console.log(`${r.name.padEnd(24)} ${r.state.padEnd(12)} ${where}`);
       if (r.allowDir) console.log(`${' '.repeat(24)} ${' '.repeat(12)} may work in ${r.allowDir}`);
       console.log(`${' '.repeat(24)} ${' '.repeat(12)} machine secrets: ${r.machineSecrets ? 'on' : 'off'}`);
+      if (r.mcpFromClaude) console.log(`${' '.repeat(24)} ${' '.repeat(12)} Claude Code MCP servers: offered`);
     }
   });
 

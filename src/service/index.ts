@@ -26,7 +26,7 @@ export { deviceOf, readConfig } from './config.js';
  *  perfectly ordinary run look broken. */
 export function readEnvFile(path: string): {
   server?: string; token?: string; allowDir?: string; name?: string; settings?: Record<string, string>;
-  engram?: string; claudeEnv?: string; machineSecrets?: boolean;
+  engram?: string; claudeEnv?: string; machineSecrets?: boolean; mcpFromClaude?: boolean;
 } {
   const config = readConfig(path);
   if (!config) return {};
@@ -36,6 +36,7 @@ export function readEnvFile(path: string): {
     ...(config.engram ? { engram: config.engram } : {}),
     ...(config.claudeEnv ? { claudeEnv: config.claudeEnv } : {}),
     ...(config.machineSecrets ? { machineSecrets: true } : {}),
+    ...(config.mcpFromClaude ? { mcpFromClaude: true } : {}),
   };
 }
 
@@ -63,6 +64,8 @@ export interface Installed {
   allowDir: string | undefined;
   /** Whether this install lets the server manage the machine's secret store. */
   machineSecrets: boolean;
+  /** Whether this install offers Claude Code's user-scope MCP servers to turns. */
+  mcpFromClaude: boolean;
   state: string;
 }
 
@@ -89,6 +92,8 @@ export function configForInstall(req: InstallRequest, name: string, existing: Br
     // An operator opt-in like --local-tools: given again on every install,
     // or machine secrets are off. Never carried over.
     machineSecrets: req.machineSecrets === true,
+    // The same: an opt-in given again on every install, never carried over.
+    mcpFromClaude: req.mcpFromClaude === true,
     // The version doing the install is the version installed. From here on
     // the server's desired version moves it (src/selfupdate/), or a person
     // edits this one line.
@@ -150,6 +155,7 @@ export function listBridges(): Installed[] {
       device: deviceOf(config.server),
       allowDir: config.allowDir,
       machineSecrets: config.machineSecrets === true,
+      mcpFromClaude: config.mcpFromClaude === true,
       state: status(pathsFor(name)),
     });
   }

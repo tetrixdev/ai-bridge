@@ -153,7 +153,8 @@ a file:
 
 ```sh
 ai-bridge --server wss://... --allow-dir ~/work --mcp-from-claude
-# or, for a service: AI_BRIDGE_MCP_FROM_CLAUDE=1 in its env file
+# or, for a service: ai-bridge install ... --mcp-from-claude, which records
+# AI_BRIDGE_MCP_FROM_CLAUDE=1 in its env file (given again on every install, or off)
 ```
 
 - **Which servers:** only `mcpServers` at the top of `~/.claude.json`

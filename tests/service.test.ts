@@ -192,6 +192,19 @@ describe('machine secrets, recorded for the service', () => {
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'bridge-test-')); });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
+  test('--mcp-from-claude round trips as AI_BRIDGE_MCP_FROM_CLAUDE=1, is absent when off, and is never carried over', () => {
+    const on = join(dir, 'mcp-on.env');
+    writeConfig(on, { server: 'wss://h/bridge', token: 't', mcpFromClaude: true });
+    expect(readFileSync(on, 'utf8')).toContain('AI_BRIDGE_MCP_FROM_CLAUDE=1\n');
+    expect(readConfig(on)).toMatchObject({ mcpFromClaude: true });
+    const off = join(dir, 'mcp-off.env');
+    writeConfig(off, { server: 'wss://h/bridge', token: 't' });
+    expect(readFileSync(off, 'utf8')).not.toContain('AI_BRIDGE_MCP_FROM_CLAUDE');
+    const existing = { server: 'wss://h/bridge', token: 'old', mcpFromClaude: true };
+    expect(configForInstall({ server: 'wss://h/bridge', token: 'new' }, 'h', existing).mcpFromClaude).toBe(false);
+    expect(configForInstall({ server: 'wss://h/bridge', token: 'new', mcpFromClaude: true }, 'h', existing).mcpFromClaude).toBe(true);
+  });
+
   test('--machine-secrets round trips as AI_BRIDGE_MACHINE_SECRETS=1, and is absent when off', () => {
     const on = join(dir, 'on.env');
     writeConfig(on, { server: 'wss://h/bridge', token: 't', machineSecrets: true });
