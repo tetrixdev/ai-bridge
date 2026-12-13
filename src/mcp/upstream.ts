@@ -97,6 +97,13 @@ interface UpstreamCommon {
    * tools/list_changed; otherwise 5000 to 86400000.
    */
   tools_refresh_ms?: number;
+  /**
+   * Redact literal `env`/`headers` values too, not only resolved references.
+   * Set for servers imported from Claude Code's own configuration
+   * (`--mcp-from-claude`), whose literals may be credentials; never read from
+   * an upstreams file, which refuses a literal credential instead.
+   */
+  redact_literals?: boolean;
 }
 
 export type UpstreamConfig =
@@ -148,6 +155,13 @@ const NAME = /^[a-z0-9_-]{1,32}$/i;
 const SECRET_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'api-key']);
 /** Environment names that look like a credential. */
 const SECRET_ENV = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL)/i;
+
+/**
+ * With `redact_literals`, a literal value at least this long is redacted
+ * whatever its name: a credential under a plain name ("KEY", "X-Auth") is
+ * still hidden, while "1" or "metric" do not blank out every answer.
+ */
+const LITERAL_REDACT_MIN = 8;
 
 function isSecretName(kind: 'header' | 'env', name: string): boolean {
   return kind === 'header' ? SECRET_HEADERS.has(name.toLowerCase()) || /token|secret|api[-_]?key/i.test(name) : SECRET_ENV.test(name);
@@ -472,7 +486,13 @@ export class UpstreamHub {
       if (!m) return undefined;
       const out: Record<string, string> = {};
       for (const [k, v] of Object.entries(m)) {
-        if (typeof v === 'string') { out[k] = v; continue; }
+        if (typeof v === 'string') {
+          out[k] = v;
+          if (c.cfg.redact_literals && v !== '' && (isSecretName(kind, k) || v.length >= LITERAL_REDACT_MIN)) {
+            secrets.push({ name: `${c.name}.${k}`, value: v });
+          }
+          continue;
+        }
         let value: string;
         try { value = await this.resolveSecret(v); } catch (err) {
           throw new UpstreamError('unavailable', `${kind} ${k}: ${err instanceof Error ? err.message : String(err)}`);

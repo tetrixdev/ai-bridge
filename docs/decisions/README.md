@@ -35,3 +35,4 @@ history. Format: Engram documentation standard v1, section 3.
 | [0025](0025-background-output-growth-reaches-the-server.md) | A background command's output growth is sent to the server as a throttled `task` `output` event | accepted | 2026-12-01 |
 | [0026](0026-publish-with-npm-trusted-publishing.md) | Releases publish to npm by trusted publishing, without an npm token | accepted | 2026-12-03 |
 | [0027](0027-codex-on-exec-usage-from-app-server.md) | Codex turns run on `codex exec --json` with the prompt on stdin; only usage asks `codex app-server` | accepted | 2026-12-12 |
+| [0028](0028-claude-code-user-servers-as-upstreams-operator-opt-in.md) | Claude Code's user-scope MCP servers can be offered as upstreams, with the operator's opt-in (`--mcp-from-claude`) | accepted | 2026-12-13 |

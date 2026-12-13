@@ -145,6 +145,41 @@ tokens.
 To start over completely, stop the bridge and delete
 `~/.ai-bridge/mcp-oauth/`. The frames: PROTOCOL.md, "Upstream sign-in (OAuth)".
 
+## Your Claude Code servers (`--mcp-from-claude`)
+
+If you already registered servers for Claude Code at user scope
+(`claude mcp add -s user ...`), the bridge can offer those instead of, or beside,
+a file:
+
+```sh
+ai-bridge --server wss://... --allow-dir ~/work --mcp-from-claude
+# or, for a service: AI_BRIDGE_MCP_FROM_CLAUDE=1 in its env file
+```
+
+- **Which servers:** only `mcpServers` at the top of `~/.claude.json`
+  (`$CLAUDE_CONFIG_DIR/.claude.json` when that is set), which is user scope.
+  Project and local scope servers belong to one folder and are not read.
+- **When:** once, at start. After `claude mcp add` or `remove`, restart the
+  bridge.
+- **As written:** `type` `stdio` (or none, with `command`) and `http` are
+  taken with their `command`, `args`, `env`, `url` and `headers`. A stdio
+  server gets the safe environment plus its own `env`, as above. Literal values
+  are **not** refused here, since they already sit in Claude Code's file; every
+  value under a credential-looking name, and every value of 8 characters or
+  more, is redacted from what leaves the bridge, and none is logged.
+- **Left out, with a warning naming the server and why:** `sse` or another
+  type the bridge does not speak; `${VAR}` expansion anywhere (Claude Code
+  expands it from its own environment, which the bridge does not guess at); a
+  url with credentials in it; a name an upstream cannot have; the name
+  `bridge`, which is the bridge's own; and a name the `--mcp-upstreams` file
+  also uses, where the file wins.
+- **A file the bridge cannot read as JSON** is logged as an error and the
+  bridge starts without these servers; it does not stop.
+- **Per bridge.** Several bridges on one machine, for different web
+  applications, each decide for themselves; one without the flag offers none.
+- An HTTP server that relies on Claude Code's own OAuth sign-in is not signed
+  in here: give it `"auth": "oauth"` in an `--mcp-upstreams` file instead.
+
 ## Visibility
 
 `_meta.ui.visibility` on a tool definition (default `["model", "app"]`):

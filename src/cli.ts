@@ -11,6 +11,7 @@
  */
 
 import { readUpstreamConfig } from './mcp/upstream.js';
+import { claudeConfigPath, readClaudeUserServers } from './mcp/claude-import.js';
 import { realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -258,6 +259,14 @@ program
     process.env['AI_BRIDGE_MCP_UPSTREAMS'],
   )
   .option(
+    '--mcp-from-claude',
+    'Also offer the MCP servers you registered for Claude Code at user scope (`claude mcp add -s user`, in '
+    + '~/.claude.json) to turns, like --mcp-upstreams ones: only in workspace turns, as <name>__<tool>. Read at '
+    + 'start; restart the bridge after adding one. Off unless you pass it (or set AI_BRIDGE_MCP_FROM_CLAUDE=1). '
+    + 'See docs/mcp-upstreams.md.',
+    envSwitch(process.env['AI_BRIDGE_MCP_FROM_CLAUDE']),
+  )
+  .option(
     '--log-file <path>',
     'Also append logs to this file (or set AI_BRIDGE_LOG_FILE env var). Rotates once past 5 MB, keeping one previous copy.',
     process.env['AI_BRIDGE_LOG_FILE'],
@@ -267,7 +276,7 @@ program
     localTools: boolean; engram?: string; engramToken?: string; claudeEnv?: string;
     deviceLabel?: string; deviceMode: string; identityFile: string; localDataDir: string;
     allowDir: string[]; api?: string; keepAttachments: boolean; allowNative: boolean;
-    envFile?: string; installName?: string; selfUpdate: boolean; mcpUpstreams?: string;
+    envFile?: string; installName?: string; selfUpdate: boolean; mcpUpstreams?: string; mcpFromClaude: boolean;
     allowWebSearch: boolean; machineSecrets: boolean;
   } & AttachmentOptionValues) => {
     opts.installName = process.env['AI_BRIDGE_NAME'] || undefined;
@@ -357,6 +366,21 @@ program
       } catch (err) {
         log.error(err instanceof Error ? err.message : String(err));
         process.exit(1);
+      }
+    }
+    // Claude Code's user-scope servers, when the operator asked for them
+    // (decision 0028). Names and reasons are logged; values never are.
+    if (opts.mcpFromClaude) {
+      try {
+        const found = readClaudeUserServers(claudeConfigPath(), Object.keys(mcpUpstreams ?? {}));
+        for (const s of found.skipped) log.warn('--mcp-from-claude: server left out', { name: s.name, reason: s.reason });
+        log.info('--mcp-from-claude: ON', { from: found.path, servers: Object.keys(found.servers) });
+        if (Object.keys(found.servers).length) mcpUpstreams = { ...found.servers, ...(mcpUpstreams ?? {}) };
+      } catch (err) {
+        // Not fatal, unlike a bad --mcp-upstreams file: Claude Code rewrites
+        // this file all the time, and a bridge that will not start takes every
+        // chat with it. Started without them, said loudly.
+        log.error(`${err instanceof Error ? err.message : String(err)}; starting without Claude Code's servers`);
       }
     }
 
