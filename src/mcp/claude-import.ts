@@ -21,7 +21,9 @@
  *     other type it does not know;
  *   - `${VAR}` expansion anywhere: Claude Code expands it from its own
  *     environment, the bridge does not guess at one;
- *   - credentials in the url, or a url that is not http(s).
+ *   - credentials in the url, or a url that is not http(s);
+ *   - `headersHelper` or `oauth`, which only Claude Code itself acts on;
+ *   - a url without `type: "http"` (Claude Code allows a missing type only for stdio).
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -64,7 +66,9 @@ const EXPANSION = /\$\{[^}]*\}/;
 function convert(raw: unknown): UpstreamConfig | string {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'not an object';
   const c = raw as Record<string, unknown>;
-  const type = c['type'] ?? (typeof c['url'] === 'string' ? 'http' : 'stdio');
+  // Claude Code allows a missing type only for stdio.
+  if (c['type'] === undefined && c['url'] !== undefined) return 'a url without "type": "http"';
+  const type = c['type'] ?? 'stdio';
   if (type === 'stdio') {
     if (typeof c['command'] !== 'string' || c['command'] === '') return 'stdio without a command';
     const args = c['args'] ?? [];
@@ -83,6 +87,9 @@ function convert(raw: unknown): UpstreamConfig | string {
   }
   if (type === 'http') {
     if (typeof c['url'] !== 'string') return 'http without a url';
+    // Claude Code signs these in itself; here they would connect without it.
+    if (c['headersHelper'] !== undefined) return 'headersHelper, which only Claude Code runs';
+    if (c['oauth'] !== undefined) return 'Claude Code\'s own OAuth sign-in; give it "auth": "oauth" in an --mcp-upstreams file';
     const headers = stringMap(c['headers']);
     if (!headers) return 'headers is not a map of strings';
     if ([c['url'], ...Object.values(headers)].some((s) => EXPANSION.test(s))) {
@@ -144,4 +151,20 @@ export function readClaudeUserServers(path: string, taken: Iterable<string> = []
     out.servers[name] = cfg;
   }
   return out;
+}
+
+/**
+ * The upstreams a bridge runs with: the `--mcp-upstreams` file's, plus Claude
+ * Code's user-scope servers when the operator asked (`fromClaude`). The file
+ * wins a name both use. Throws only as readClaudeUserServers does.
+ */
+export function withClaudeServers(
+  explicit: Record<string, UpstreamConfig> | undefined,
+  fromClaude: boolean,
+  path: string,
+): { upstreams: Record<string, UpstreamConfig> | undefined; imported: ClaudeImport | null } {
+  if (!fromClaude) return { upstreams: explicit, imported: null };
+  const imported = readClaudeUserServers(path, Object.keys(explicit ?? {}));
+  const merged = { ...imported.servers, ...(explicit ?? {}) };
+  return { upstreams: Object.keys(merged).length ? merged : undefined, imported };
 }

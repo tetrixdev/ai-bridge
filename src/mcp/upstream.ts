@@ -163,6 +163,33 @@ const SECRET_ENV = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTI
  */
 const LITERAL_REDACT_MIN = 8;
 
+/**
+ * Credentials an imported entry may carry outside `env` and `headers`: the value
+ * after a credential-looking flag in `args` (`--api-key X`, `--token=X`), and in
+ * a url every query value and every long path segment (`/mcp/<token>/sse`).
+ */
+function literalElsewhere(server: string, cfg: UpstreamConfig): Redaction[] {
+  const out: Redaction[] = [];
+  if ('command' in cfg) {
+    const args = cfg.args ?? [];
+    args.forEach((a, i) => {
+      const eq = /^--?([^=\s]+)=(.+)$/.exec(a);
+      if (eq && isSecretName('env', eq[1]!.replace(/-/g, '_'))) out.push({ name: `${server}.args`, value: eq[2]! });
+      else if (/^--?[^=\s]+$/.test(a) && isSecretName('env', a.replace(/^-+/, '').replace(/-/g, '_')) && args[i + 1] !== undefined) {
+        out.push({ name: `${server}.args`, value: args[i + 1]! });
+      }
+    });
+  } else {
+    let url: URL | null = null;
+    try { url = new URL(cfg.url); } catch { /* checked at import */ }
+    if (url) {
+      for (const [, v] of url.searchParams) if (v.length >= 4) out.push({ name: `${server}.url`, value: v });
+      for (const seg of url.pathname.split('/')) if (seg.length >= 16) out.push({ name: `${server}.url`, value: seg });
+    }
+  }
+  return out;
+}
+
 function isSecretName(kind: 'header' | 'env', name: string): boolean {
   return kind === 'header' ? SECRET_HEADERS.has(name.toLowerCase()) || /token|secret|api[-_]?key/i.test(name) : SECRET_ENV.test(name);
 }
@@ -350,11 +377,24 @@ function answeredByServer(err: unknown): boolean {
   return err instanceof McpError && err.code !== ErrorCode.ConnectionClosed && err.code !== ErrorCode.RequestTimeout;
 }
 
+/**
+ * Redact every string VALUE in a result, walking it, never its JSON text: a
+ * redacted value that happens to equal a key ("content") or a literal (true,
+ * 30000000) would otherwise rewrite the structure and empty or break the result.
+ */
 function scrubDeep<T>(value: T, secrets: Redaction[]): T {
   if (secrets.length === 0 || value === undefined) return value;
-  const text = JSON.stringify(value);
-  const clean = scrub(text, secrets.map((s) => ({ name: s.name, value: JSON.stringify(s.value).slice(1, -1) })));
-  return clean === text ? value : JSON.parse(clean) as T;
+  const walk = (v: unknown): unknown => {
+    if (typeof v === 'string') return scrub(v, secrets);
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, x] of Object.entries(v as Record<string, unknown>)) out[k] = walk(x);
+      return out;
+    }
+    return v;
+  };
+  return walk(value) as T;
 }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +485,9 @@ export class UpstreamHub {
         if (!options.oauthDir) throw new Error(`MCP upstream "${name}": an OAuth upstream needs a data directory`);
         oauth = new UpstreamOAuth(name, cfg.url, cfg.oauth ?? {}, new OAuthStore(options.oauthDir));
       }
-      const refs = Object.values(('url' in cfg ? cfg.headers : cfg.env) ?? {}).some((v) => typeof v !== 'string');
+      const values = Object.values(('url' in cfg ? cfg.headers : cfg.env) ?? {});
+      // An imported server's literals may be credentials (redact_literals): say it has some.
+      const refs = values.some((v) => typeof v !== 'string') || (cfg.redact_literals === true && values.some((v) => v !== ''));
       this.conns.set(name, {
         name, cfg, client: null, connecting: null, tools: [], resourceUi: null,
         secrets: [], failures: 0, retryTimer: null, lastError: null,
@@ -489,7 +531,9 @@ export class UpstreamHub {
         if (typeof v === 'string') {
           out[k] = v;
           if (c.cfg.redact_literals && v !== '' && (isSecretName(kind, k) || v.length >= LITERAL_REDACT_MIN)) {
-            secrets.push({ name: `${c.name}.${k}`, value: v });
+            // The bare token too: an error that echoes only it must not get through.
+            const bare = /^(?:bearer|basic|token)\s+(\S.*)$/i.exec(v)?.[1];
+            secrets.push({ name: `${c.name}.${k}`, value: bare ?? v });
           }
           continue;
         }
@@ -506,6 +550,7 @@ export class UpstreamHub {
     };
     const env = 'command' in c.cfg ? await resolveMap('env', c.cfg.env) : undefined;
     const headers = 'url' in c.cfg ? await resolveMap('header', c.cfg.headers) : undefined;
+    if (c.cfg.redact_literals) secrets.push(...literalElsewhere(c.name, c.cfg));
     c.secrets = secrets;
     return { ...(env ? { env } : {}), ...(headers ? { headers } : {}) };
   }

@@ -31,9 +31,15 @@ them as they get every bridge tool.
 - Entries are taken as written. Literal `env` and `headers` values are not
   refused (they already sit in Claude Code's file), but are redacted from
   everything that leaves the bridge when the name looks like a credential or the
-  value is 8 characters or longer (`redact_literals`); none is logged.
+  value is 8 characters or longer, the bare token without a `Bearer ` prefix;
+  so are a credential flag's value in `args` and a url's query values and long
+  path segments (`redact_literals`). None is logged. Redaction walks a result's
+  string values, never its JSON text, so a redacted word cannot rewrite a key.
+- An upstream tool never takes a name the bridge or the server already uses
+  (`registerBridgeTools`): theirs win, for every upstream.
 - Left out with a warning naming the server and the reason: `sse` and unknown
-  types, `${VAR}` expansion, credentials in a url, a name an upstream cannot
+  types, `${VAR}` expansion, credentials in a url, a url without
+  `"type": "http"`, `headersHelper` and Claude Code's `oauth`, a name an upstream cannot
   have, the name `bridge` (the bridge's own tools always win), and a name the
   `--mcp-upstreams` file also uses (the file wins).
 - A file that is not JSON is an error in the log and the bridge starts without

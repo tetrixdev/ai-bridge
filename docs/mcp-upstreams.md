@@ -164,13 +164,19 @@ ai-bridge --server wss://... --allow-dir ~/work --mcp-from-claude
 - **As written:** `type` `stdio` (or none, with `command`) and `http` are
   taken with their `command`, `args`, `env`, `url` and `headers`. A stdio
   server gets the safe environment plus its own `env`, as above. Literal values
-  are **not** refused here, since they already sit in Claude Code's file; every
-  value under a credential-looking name, and every value of 8 characters or
-  more, is redacted from what leaves the bridge, and none is logged.
+  are **not** refused here, since they already sit in Claude Code's file.
+  Redacted from what leaves the bridge, and never logged: every `env` or
+  `headers` value under a credential-looking name (4 characters or more, as all
+  redaction) or of 8 characters or more (a `Bearer `/`Basic `/`Token ` prefix
+  stripped, so the bare token is caught too); in `args`, the value after a
+  credential-looking flag (`--api-key X`, `--token=X`); in a url, every query
+  value and every path segment of 16 characters or more.
 - **Left out, with a warning naming the server and why:** `sse` or another
   type the bridge does not speak; `${VAR}` expansion anywhere (Claude Code
   expands it from its own environment, which the bridge does not guess at); a
-  url with credentials in it; a name an upstream cannot have; the name
+  url with credentials in it; a url without `"type": "http"`; `headersHelper`
+  or Claude Code's own `oauth` settings, which only Claude Code acts on; a name
+  an upstream cannot have; the name
   `bridge`, which is the bridge's own; and a name the `--mcp-upstreams` file
   also uses, where the file wins.
 - **A file the bridge cannot read as JSON** is logged as an error and the
@@ -179,6 +185,9 @@ ai-bridge --server wss://... --allow-dir ~/work --mcp-from-claude
   applications, each decide for themselves; one without the flag offers none.
 - An HTTP server that relies on Claude Code's own OAuth sign-in is not signed
   in here: give it `"auth": "oauth"` in an `--mcp-upstreams` file instead.
+- **Names:** an upstream tool whose full name (`<server>__<tool>`) is already
+  the bridge's (`bridge__attach_file`) or one of the web application's tools is
+  left out with a warning, for imported and `--mcp-upstreams` servers alike.
 
 ## Visibility
 

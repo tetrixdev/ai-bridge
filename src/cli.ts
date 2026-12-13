@@ -11,7 +11,7 @@
  */
 
 import { readUpstreamConfig } from './mcp/upstream.js';
-import { claudeConfigPath, readClaudeUserServers } from './mcp/claude-import.js';
+import { claudeConfigPath, withClaudeServers } from './mcp/claude-import.js';
 import { realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -372,10 +372,10 @@ program
     // (decision 0028). Names and reasons are logged; values never are.
     if (opts.mcpFromClaude) {
       try {
-        const found = readClaudeUserServers(claudeConfigPath(), Object.keys(mcpUpstreams ?? {}));
-        for (const s of found.skipped) log.warn('--mcp-from-claude: server left out', { name: s.name, reason: s.reason });
-        log.info('--mcp-from-claude: ON', { from: found.path, servers: Object.keys(found.servers) });
-        if (Object.keys(found.servers).length) mcpUpstreams = { ...found.servers, ...(mcpUpstreams ?? {}) };
+        const { upstreams, imported } = withClaudeServers(mcpUpstreams, true, claudeConfigPath());
+        for (const s of imported?.skipped ?? []) log.warn('--mcp-from-claude: server left out', { name: s.name, reason: s.reason });
+        log.info('--mcp-from-claude: ON', { from: imported?.path, servers: Object.keys(imported?.servers ?? {}) });
+        mcpUpstreams = upstreams;
       } catch (err) {
         // Not fatal, unlike a bad --mcp-upstreams file: Claude Code rewrites
         // this file all the time, and a bridge that will not start takes every

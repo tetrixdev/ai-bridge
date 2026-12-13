@@ -864,11 +864,20 @@ export class Bridge extends EventEmitter<BridgeEvents> {
    * that registered no tools at all, which used to configure none.
    */
   private registerBridgeTools(): void {
+    // An upstream tool never takes a name the bridge or the server already
+    // uses: theirs win, and the upstream one is left out (and so never
+    // dispatched, since dispatch checks hasBridgeTool).
+    const taken = new Set([ATTACH_FILE_TOOL, ...this.currentTools.map((t) => t.name)]);
+    const upstream = (this.upstream?.definitions() ?? []).filter((t) => {
+      if (!taken.has(t.name)) return true;
+      log.warn('upstream tool left out: the name is the bridge\'s or the server\'s own', { name: t.name });
+      return false;
+    });
     const tools = this.cliIsolation === 'isolated'
       ? []
       : [ATTACH_FILE_TOOL_DEFINITION as unknown as import('./protocol/types.js').ToolDefinition,
          // MCP Apps: the operator's own upstream MCP servers.
-         ...(this.upstream?.definitions() ?? [])];
+         ...upstream];
 
     this.mcpServer.setBridgeTools(tools);
   }
