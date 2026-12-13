@@ -813,7 +813,9 @@ installCommand
       console.log(opts.machineSecrets
         ? `\nMachine secrets: on (${defaultSecretsDir()}). The server may list, add, replace, describe and remove secrets there, never read one.`
         : '\nMachine secrets: off (no --machine-secrets).');
-      if (opts.mcpFromClaude) console.log(`\nYour Claude Code MCP servers (user scope, ${claudeConfigPath()}): offered to turns. Restart the service after adding one.`);
+      console.log(opts.mcpFromClaude
+        ? `\nYour Claude Code MCP servers (user scope, ~/.claude.json): offered to turns. Restart the service after adding one.${process.env['CLAUDE_CONFIG_DIR'] ? ' CLAUDE_CONFIG_DIR is not passed to the service, so it reads ~/.claude.json.' : ''}`
+        : '\nYour Claude Code MCP servers: not offered (no --mcp-from-claude).');
       // A user service stops when you log out, which on a machine reached over
       // SSH means it stops the moment you disconnect.
       if (process.platform === 'linux') {
@@ -1031,7 +1033,7 @@ program
       console.log(`${r.name.padEnd(24)} ${r.state.padEnd(12)} ${where}`);
       if (r.allowDir) console.log(`${' '.repeat(24)} ${' '.repeat(12)} may work in ${r.allowDir}`);
       console.log(`${' '.repeat(24)} ${' '.repeat(12)} machine secrets: ${r.machineSecrets ? 'on' : 'off'}`);
-      if (r.mcpFromClaude) console.log(`${' '.repeat(24)} ${' '.repeat(12)} Claude Code MCP servers: offered`);
+      console.log(`${' '.repeat(24)} ${' '.repeat(12)} Claude Code MCP servers: ${r.mcpFromClaude ? 'offered' : 'off'}`);
     }
   });
 
