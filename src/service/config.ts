@@ -56,6 +56,11 @@ export interface BridgeConfig {
    * AI_BRIDGE_MACHINE_SECRETS=1. Absent or false means off.
    */
   machineSecrets?: boolean | undefined;
+  /**
+   * Claude Code's user-scope MCP servers are offered to turns (decision 0028),
+   * recorded as AI_BRIDGE_MCP_FROM_CLAUDE=1. Absent or false means off.
+   */
+  mcpFromClaude?: boolean | undefined;
 }
 
 /** Whether an environment value turns a switch on: 1, true or yes (any case). */
@@ -66,7 +71,7 @@ export function envSwitch(value: string | undefined): boolean {
 /** Keys this module writes. Anything else in the file belongs to somebody else. */
 const OWN_KEYS = new Set([
   'AI_BRIDGE_SERVER', 'AI_BRIDGE_TOKEN', 'AI_BRIDGE_ALLOW_DIR', 'AI_BRIDGE_NAME', 'AI_BRIDGE_VERSION',
-  'ENGRAM_URL', 'AI_BRIDGE_CLAUDE_ENV', 'AI_BRIDGE_MACHINE_SECRETS',
+  'ENGRAM_URL', 'AI_BRIDGE_CLAUDE_ENV', 'AI_BRIDGE_MACHINE_SECRETS', 'AI_BRIDGE_MCP_FROM_CLAUDE',
   ...ATTACHMENT_ENV_KEYS,
 ]);
 
@@ -108,6 +113,7 @@ export function readConfig(path: string): BridgeConfig | null {
     ...(out['ENGRAM_URL'] ? { engram: out['ENGRAM_URL'] } : {}),
     ...(out['AI_BRIDGE_CLAUDE_ENV'] ? { claudeEnv: out['AI_BRIDGE_CLAUDE_ENV'] } : {}),
     ...(envSwitch(out['AI_BRIDGE_MACHINE_SECRETS']) ? { machineSecrets: true } : {}),
+    ...(envSwitch(out['AI_BRIDGE_MCP_FROM_CLAUDE']) ? { mcpFromClaude: true } : {}),
     ...(Object.keys(settings).length > 0 ? { settings } : {}),
   };
 }
@@ -143,6 +149,7 @@ export function writeConfig(path: string, config: BridgeConfig): void {
     ...(config.engram ? [`ENGRAM_URL=${config.engram}`] : []),
     ...(config.claudeEnv ? [`AI_BRIDGE_CLAUDE_ENV=${config.claudeEnv}`] : []),
     ...(config.machineSecrets ? ['AI_BRIDGE_MACHINE_SECRETS=1'] : []),
+    ...(config.mcpFromClaude ? ['AI_BRIDGE_MCP_FROM_CLAUDE=1'] : []),
     ...settings,
     ...foreign,
     '',

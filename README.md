@@ -230,7 +230,7 @@ are left where they are.
 | `--machine-secrets` | `AI_BRIDGE_MACHINE_SECRETS=1` | Permit the server to manage the secret store on this machine (`~/.ai-bridge/secrets`): list, add or replace, describe, remove; never read a value. **Off unless you pass it.** See [Machine secrets](#machine-secrets-off-unless---machine-secrets) |
 | `--keep-attachments` | | Keep downloaded attachments after a turn instead of deleting them. Debugging aid |
 | `--mcp-upstreams <file>` | `AI_BRIDGE_MCP_UPSTREAMS` | MCP servers this bridge connects to itself and offers to the CLI, with their MCP Apps views passed to the web application. See [MCP servers of your own](#mcp-servers-of-your-own-mcp-apps) |
-| `--mcp-from-claude` | `AI_BRIDGE_MCP_FROM_CLAUDE=1` | Also offer the MCP servers you registered for Claude Code at user scope (`claude mcp add -s user`), the same way. Read at start. **Off unless you pass it.** See [MCP servers of your own](#mcp-servers-of-your-own-mcp-apps) |
+| `--mcp-from-claude` | `AI_BRIDGE_MCP_FROM_CLAUDE=1` | Also offer the MCP servers you registered for Claude Code at user scope (`claude mcp add -s user`), the same way. Read at start. **Off unless you pass it.** `install --mcp-from-claude` records it for a service. See [MCP servers of your own](#mcp-servers-of-your-own-mcp-apps) |
 
 ## Working in a repository
 
