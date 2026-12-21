@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { ClaudeAdapter } from '../../src/providers/claude.js';
-import { resumeModel, settingsFiles } from '../../src/providers/claude-model.js';
+import { resumeModel, settingsFiles, setManagedSettingsPathForTests } from '../../src/providers/claude-model.js';
 import { noteDetectedClaudeVersion, getDetectedClaudeVersion } from '../../src/providers/subagent-prompt.js';
 import type { AdapterStreamEvent, ExecutionContext } from '../../src/providers/base.js';
 import type { AiRequestMessage } from '../../src/protocol/types.js';
@@ -28,10 +28,12 @@ beforeAll(() => {
   mkdirSync(configDir);
   savedVersion = getDetectedClaudeVersion();
   noteDetectedClaudeVersion('2.1.354');
+  setManagedSettingsPathForTests(join(workingDir, 'managed.json'));
 });
 
 afterAll(() => {
   noteDetectedClaudeVersion(savedVersion);
+  setManagedSettingsPathForTests(null);
   rmSync(workingDir, { recursive: true, force: true });
 });
 
@@ -77,6 +79,8 @@ const modelOf = (args: string[]): string | null => {
 
 describe('resumeModel()', () => {
   const V = '2.1.354';
+  beforeAll(() => setManagedSettingsPathForTests(null));
+  afterAll(() => setManagedSettingsPathForTests(join(workingDir, 'managed.json')));
   const files = (map: Record<string, string>) => (p: string): string => {
     if (p in map) return map[p]!;
     throw new Error('ENOENT');
@@ -89,12 +93,18 @@ describe('resumeModel()', () => {
     expect(settingsFiles({ HOME: '/h' }, null)).toEqual([managed, '/h/.claude/settings.json']);
   });
 
-  it('takes ANTHROPIC_MODEL from the environment over every settings file', () => {
-    expect(resumeModel({ ...env, ANTHROPIC_MODEL: 'sonnet' }, '/w', V, files({ [managed]: '{"model":"haiku"}' }))).toBe('sonnet');
+  it("takes ANTHROPIC_MODEL from a settings file's env block first, over the shell's", () => {
+    expect(resumeModel({ ...env, ANTHROPIC_MODEL: 'sonnet' }, '/w', V, files({ '/u/settings.json': '{"env":{"ANTHROPIC_MODEL":"opus"}}' }))).toBe('opus');
   });
 
-  it("then ANTHROPIC_MODEL from a settings file's env block, over any model setting", () => {
+  it('then ANTHROPIC_MODEL from the environment, over any model setting', () => {
+    expect(resumeModel({ ...env, ANTHROPIC_MODEL: 'sonnet' }, '/w', V, files({ [managed]: '{"model":"haiku"}' }))).toBe('sonnet');
     expect(resumeModel(env, '/w', V, files({ [managed]: '{"model":"haiku"}', '/u/settings.json': '{"env":{"ANTHROPIC_MODEL":"opus"}}' }))).toBe('opus');
+  });
+
+  it('finds the managed file per platform', () => {
+    expect(settingsFiles({ HOME: '/h' }, null, 'darwin')[0]).toBe('/Library/Application Support/ClaudeCode/managed-settings.json');
+    expect(settingsFiles({ HOME: '/h' }, null, 'win32')[0]).toBe('C:\\Program Files\\ClaudeCode\\managed-settings.json');
   });
 
   it('then the model of the highest-precedence file that sets one', () => {

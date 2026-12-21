@@ -11,14 +11,20 @@
  * intact.
  *
  * So a resume with no requested model passes what a fresh turn would choose,
- * in the CLI's order (code.claude.com/docs/en/model-config):
- *   1. ANTHROPIC_MODEL: the process environment, else the `env` block of the
- *      highest-precedence settings file that sets it;
+ * following the CLI's order (code.claude.com/docs/en/model-config):
+ *   1. ANTHROPIC_MODEL: the `env` block of the highest-precedence settings file
+ *      that sets it (a settings env block overrides the shell's, checked on
+ *      2.1.354), else the process environment;
  *   2. `model` in the highest-precedence settings file that sets it;
  *   3. `default`, the account's current default.
- * Settings files, highest first: managed (/etc/claude-code), the working
+ * Settings files, highest first: the managed file (per platform), the working
  * directory's .claude/settings.local.json and .claude/settings.json, then the
  * user's (under CLAUDE_CONFIG_DIR, else ~/.claude).
+ *
+ * Known limit: managed settings the bridge cannot read as a file (pushed from
+ * the admin console, managed-settings.d drop-ins, MDM or plist policies) are
+ * not seen. Where one of those sets a model, a resume passes the next source's
+ * model or `default` instead.
  *
  * `default` is only passed on a CLI known to accept it (RESUME_MODEL_MIN_VERSION,
  * checked on 2.1.346, 2.1.353 and 2.1.354). On an older or undetected CLI the
@@ -34,13 +40,29 @@ import { getDetectedClaudeVersion, isVersionAtLeast } from './subagent-prompt.js
 /** Oldest Claude Code checked to accept `--model default` on a resume. */
 export const RESUME_MODEL_MIN_VERSION = '2.1.346';
 
-const MANAGED_SETTINGS = '/etc/claude-code/managed-settings.json';
+/** Where Claude Code reads its managed settings file on this platform. */
+function managedSettingsPath(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
+  if (platform === 'win32') return 'C:\\Program Files\\ClaudeCode\\managed-settings.json';
+  return '/etc/claude-code/managed-settings.json';
+}
+
+let managedOverride: string | null = null;
+
+/** Point the managed settings file elsewhere, so tests do not read the host's. */
+export function setManagedSettingsPathForTests(path: string | null): void {
+  managedOverride = path;
+}
 
 /** The settings files that can name a model, highest precedence first. */
-export function settingsFiles(env: NodeJS.ProcessEnv, workingDir: string | null): string[] {
+export function settingsFiles(
+  env: NodeJS.ProcessEnv,
+  workingDir: string | null,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
   const userDir = env['CLAUDE_CONFIG_DIR']?.trim() || join(env['HOME']?.trim() || homedir(), '.claude');
   return [
-    MANAGED_SETTINGS,
+    managedOverride ?? managedSettingsPath(platform),
     ...(workingDir ? [join(workingDir, '.claude', 'settings.local.json'), join(workingDir, '.claude', 'settings.json')] : []),
     join(userDir, 'settings.json'),
   ];
@@ -68,8 +90,8 @@ export function resumeModel(
     }
   });
   const fromEnv =
-    text(env['ANTHROPIC_MODEL']) ??
-    settings.map((s) => text((s.env as Record<string, unknown> | undefined)?.['ANTHROPIC_MODEL'])).find((m) => m !== null);
+    settings.map((s) => text((s.env as Record<string, unknown> | undefined)?.['ANTHROPIC_MODEL'])).find((m) => m !== null) ??
+    text(env['ANTHROPIC_MODEL']);
   if (fromEnv) return fromEnv;
   return settings.map((s) => text(s.model)).find((m) => m !== null) ?? 'default';
 }
