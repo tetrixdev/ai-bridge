@@ -96,4 +96,24 @@ describe('the notification grace while the main assistant works', () => {
     expect(turn.record.eofAt).toBe(turn.record.written);
     expect(of(turn.events, 'error')).toEqual([]);
   }, 20_000);
+
+  it('still closes when the owed answer was folded into a turn already running', async () => {
+    const started = Date.now();
+    const turn = await runInputTurn({
+      message: 'go',
+      steps: [
+        echo('go'), init,
+        helperStarted('a1'), text('Helper launched.'), result(),
+        ...ended('a1'),
+        // Working again stops the grace; this turn's result is unstamped, so nothing settles a1.
+        init, toolCall('t1'), { sleep: GRACE_MS * 2 }, text('Read it along the way.'), result(),
+        { waitEof: true },
+      ],
+      notificationTurnGraceMs: GRACE_MS,
+    });
+
+    expect(turn.record.eofAt).toBe(turn.record.written);
+    expect(of(turn.events, 'input_closed').map((e) => e.data)).toEqual([{ reason: 'idle' }]);
+    expect(Date.now() - started).toBeLessThan(6000);
+  }, 20_000);
 });

@@ -337,6 +337,31 @@ describe('how long one command may hold the assistant', () => {
     expect(flat(buildBridgeAddendum(longer, { acceptsInput: true }))).toContain('holds you for at most 5 minutes');
   });
 
+  // Claude Code 2.1.345 holds for the HIGHER of the two keys (default 12000 with max 4000 held for 12 s).
+  it('honours a server that sets only a shorter maximum', () => {
+    const { values } = resolveBridgeEnv({ [MAX]: '60000' }, { acceptsInput: true });
+    expect(values[DEFAULT]).toBe('60000');
+    expect(flat(buildBridgeAddendum(values, { acceptsInput: true }))).toContain('holds you for at most 1 minute**');
+  });
+
+  it('names the limit that applies when the default is above the maximum', () => {
+    const { values } = resolveBridgeEnv({ [DEFAULT]: '600000' }, { acceptsInput: true });
+    expect(flat(buildBridgeAddendum(values, { acceptsInput: true }))).toContain('holds you for at most 10 minutes');
+    expect(flat(buildHelperAddendum(values))).toContain('holds you for at most 10 minutes');
+
+    const unsetDefault = resolveBridgeEnv({ [DEFAULT]: null, [MAX]: '60000' }, { acceptsInput: true }).values;
+    expect(flat(buildBridgeAddendum(unsetDefault, { acceptsInput: true }))).toContain('holds you for at most 2 minutes');
+  });
+
+  it('names a server\'s own limits on a turn where the CLI stops the command', () => {
+    const { values } = resolveBridgeEnv({ [DEFAULT]: '300000', [MAX]: '1800000' });
+    for (const text of [buildBridgeAddendum(values), buildHelperAddendum(values)]) {
+      expect(flat(text)).toContain('5 minutes');
+      expect(flat(text)).toContain('30 minutes at most');
+      expect(flat(text)).not.toContain('10 at most');
+    }
+  });
+
   it('keeps the old wording where no limit is set', () => {
     const cases: Array<Record<string, string | null>> = [{ [BACKGROUND]: '1' }, { [MAX]: null }];
     for (const overrides of cases) {
