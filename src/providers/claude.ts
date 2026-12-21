@@ -56,6 +56,7 @@ import { buildSpawnEnv, appendStderr, formatStderrMessage, resolveSystemPrompt }
 import { startTurnTimeouts, clearRequestTimeout, type TurnTimeouts } from './timeout.js';
 import { BRIDGE_MCP_SERVER_NAME, writeClaudeMcpConfig } from '../mcp/cli-config.js';
 import { resumeAwareErrorCode } from './session-error.js';
+import { resumeModel } from './claude-model.js';
 import {
   boundArguments,
   boundTaskText,
@@ -247,9 +248,14 @@ export class ClaudeAdapter extends ProviderAdapter {
       args.push('--input-format', 'stream-json', '--replay-user-messages');
     }
 
-    // Add model if specified in request options
+    // The model: the one the request names, else on a resume what a fresh
+    // turn would use (claude-model.ts). Without that, `--resume` keeps the
+    // session's starting model through every Claude Code update.
     if (request.options?.model) {
       args.push('--model', request.options.model);
+    } else if (cliSessionId) {
+      const model = resumeModel(buildSpawnEnv(undefined, context.bridgeEnv), context.workingDir);
+      if (model !== null) args.push('--model', model);
     }
 
     // Thinking level (`options.effort`), on fresh and resumed turns alike:

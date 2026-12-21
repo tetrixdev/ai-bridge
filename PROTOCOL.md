@@ -1047,6 +1047,8 @@ When the server needs an AI response (triggered by a user message in the browser
 
 **`options`**: Provider-agnostic generation options. The bridge maps these to CLI-specific flags where supported.
 
+`options.model` applies to that one request. Send it on every request of a conversation that should stay on it: on a Claude resume whose request names no model, the bridge passes the model a fresh turn would get (ANTHROPIC_MODEL, then `model` in Claude's settings files, then `default`; managed settings it cannot read as a file, such as console-pushed or MDM policies, are not seen), so a Claude Code update reaches running conversations instead of each staying on the model it started on. Since the release after 0.49.0, on Claude Code 2.1.346+.
+
 #### Additive option: `accepts_input` — a turn that takes messages while it runs
 
 ```json
