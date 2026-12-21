@@ -631,6 +631,11 @@ export class ClaudeAdapter extends ProviderAdapter {
         // current step rather than straight away.
         if (state === 'idle' && !openingTakenIn) return;
         mainState = state;
+        // The grace counts idle time only: a notification turn that runs longer than it must not use it up.
+        if (state === 'working' && graceTimer !== null) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
         emitWholeMessage({ event: 'main_state', data: { state } });
       };
 
@@ -903,11 +908,11 @@ export class ClaudeAdapter extends ProviderAdapter {
         if (notificationsOwed > 0) {
           graceTimer ??= setTimeout(() => {
             graceTimer = null;
-            if (notificationsOwed === 0) return;
+            if (notificationsOwed === 0 || mainState !== 'idle') return;
             log.warn('No turn followed a background task ending — closing anyway', { requestId, notificationsOwed });
             notificationsOwed = 0;
             maybeClose();
-          }, NOTIFICATION_TURN_GRACE_MS);
+          }, this.notificationTurnGraceMs());
           graceTimer.unref?.();
 
           return;
@@ -1749,6 +1754,11 @@ export class ClaudeAdapter extends ProviderAdapter {
         finalizer.onChildClose(code);
       });
     });
+  }
+
+  /** NOTIFICATION_TURN_GRACE_MS; a seam so tests need not wait 10 s. */
+  protected notificationTurnGraceMs(): number {
+    return NOTIFICATION_TURN_GRACE_MS;
   }
 
   /** HELPER_RESUME_WINDOW_MS; a seam so tests need not wait 30 s. */
