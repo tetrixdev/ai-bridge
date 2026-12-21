@@ -330,6 +330,8 @@ describe('how long one command may hold the assistant', () => {
     const main = flat(buildBridgeAddendum(values, { acceptsInput: true }));
     expect(main).toContain('holds you for at most 2 minutes');
     expect(main).toContain("The person's messages wait while a command runs in the foreground");
+    expect(main).toContain('put the wait itself (`gh run watch`, an `until` loop that ends) in the background');
+    expect(main).toContain('A wait of a few seconds, such as for a container to start, is fine in the foreground');
     expect(main).not.toContain('10 at most');
     expect(flat(buildHelperAddendum(values))).toContain('holds you for at most 2 minutes');
 
