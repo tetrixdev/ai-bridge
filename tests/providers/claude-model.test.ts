@@ -1,6 +1,6 @@
 /**
  * A resumed Claude turn with no requested model runs on what a fresh turn would
- * use (ANTHROPIC_MODEL, settings.json `model`, else `default`), so a Claude Code
+ * use (ANTHROPIC_MODEL, then `model` in Claude's settings files, else `default`), so a Claude Code
  * update reaches running conversations. A requested model always wins; a fresh
  * turn's arguments are unchanged.
  */
@@ -12,21 +12,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { ClaudeAdapter } from '../../src/providers/claude.js';
-import { resumeModel } from '../../src/providers/claude-model.js';
+import { resumeModel, settingsFiles } from '../../src/providers/claude-model.js';
+import { noteDetectedClaudeVersion, getDetectedClaudeVersion } from '../../src/providers/subagent-prompt.js';
 import type { AdapterStreamEvent, ExecutionContext } from '../../src/providers/base.js';
 import type { AiRequestMessage } from '../../src/protocol/types.js';
 
 let workingDir: string;
 let configDir: string;
+let savedVersion: string | null;
 const SID = '11111111-2222-3333-4444-555555555555';
 
 beforeAll(() => {
   workingDir = realpathSync(mkdtempSync(join(tmpdir(), 'claude-model-')));
   configDir = join(workingDir, 'cfg');
   mkdirSync(configDir);
+  savedVersion = getDetectedClaudeVersion();
+  noteDetectedClaudeVersion('2.1.354');
 });
 
 afterAll(() => {
+  noteDetectedClaudeVersion(savedVersion);
   rmSync(workingDir, { recursive: true, force: true });
 });
 
@@ -71,20 +76,44 @@ const modelOf = (args: string[]): string | null => {
 };
 
 describe('resumeModel()', () => {
-  const none = (): string => { throw new Error('ENOENT'); };
-  it('takes ANTHROPIC_MODEL first', () => {
-    expect(resumeModel({ ANTHROPIC_MODEL: 'sonnet' }, () => '{"model":"haiku"}')).toBe('sonnet');
+  const V = '2.1.354';
+  const files = (map: Record<string, string>) => (p: string): string => {
+    if (p in map) return map[p]!;
+    throw new Error('ENOENT');
+  };
+  const env = { CLAUDE_CONFIG_DIR: '/u', ANTHROPIC_MODEL: undefined };
+  const managed = '/etc/claude-code/managed-settings.json';
+
+  it('reads the settings files highest first: managed, local, project, user', () => {
+    expect(settingsFiles(env, '/w')).toEqual([managed, '/w/.claude/settings.local.json', '/w/.claude/settings.json', '/u/settings.json']);
+    expect(settingsFiles({ HOME: '/h' }, null)).toEqual([managed, '/h/.claude/settings.json']);
   });
-  it('then the model in settings.json, under CLAUDE_CONFIG_DIR when set', () => {
-    let read = '';
-    expect(resumeModel({ CLAUDE_CONFIG_DIR: '/x' }, (p) => { read = p; return '{"model":"haiku"}'; })).toBe('haiku');
-    expect(read).toBe('/x/settings.json');
+
+  it('takes ANTHROPIC_MODEL from the environment over every settings file', () => {
+    expect(resumeModel({ ...env, ANTHROPIC_MODEL: 'sonnet' }, '/w', V, files({ [managed]: '{"model":"haiku"}' }))).toBe('sonnet');
   });
-  it('else default, also for a missing or broken settings file', () => {
-    expect(resumeModel({ HOME: '/nowhere' }, none)).toBe('default');
-    expect(resumeModel({ HOME: '/nowhere' }, () => 'not json')).toBe('default');
-    expect(resumeModel({ HOME: '/nowhere' }, () => '{"model":""}')).toBe('default');
-    expect(resumeModel({ HOME: '/nowhere' }, () => 'null')).toBe('default');
+
+  it("then ANTHROPIC_MODEL from a settings file's env block, over any model setting", () => {
+    expect(resumeModel(env, '/w', V, files({ [managed]: '{"model":"haiku"}', '/u/settings.json': '{"env":{"ANTHROPIC_MODEL":"opus"}}' }))).toBe('opus');
+  });
+
+  it('then the model of the highest-precedence file that sets one', () => {
+    expect(resumeModel(env, '/w', V, files({ [managed]: '{"model":"haiku"}', '/u/settings.json': '{"model":"opus"}' }))).toBe('haiku');
+    expect(resumeModel(env, '/w', V, files({ '/w/.claude/settings.json': '{"model":"haiku"}', '/u/settings.json': '{"model":"opus"}' }))).toBe('haiku');
+    expect(resumeModel(env, '/w', V, files({ '/w/.claude/settings.local.json': '{"model":"sonnet"}', '/w/.claude/settings.json': '{"model":"haiku"}' }))).toBe('sonnet');
+  });
+
+  it('else default, also for missing, broken or empty settings', () => {
+    expect(resumeModel(env, '/w', V, files({}))).toBe('default');
+    expect(resumeModel(env, '/w', V, files({ '/u/settings.json': 'not json' }))).toBe('default');
+    expect(resumeModel(env, '/w', V, files({ '/u/settings.json': '{"model":"  "}' }))).toBe('default');
+    expect(resumeModel(env, '/w', V, files({ '/u/settings.json': 'null' }))).toBe('default');
+  });
+
+  it('passes nothing on a CLI older than 2.1.346 or not detected', () => {
+    expect(resumeModel(env, '/w', '2.1.345', files({}))).toBeNull();
+    expect(resumeModel(env, '/w', null, files({}))).toBeNull();
+    expect(resumeModel(env, '/w', '2.1.346', files({}))).toBe('default');
   });
 });
 
@@ -103,9 +132,18 @@ describe('claude --model on a resume', () => {
   });
 
   it('keeps a requested model, once', async () => {
-    const args = await launch({ model: 'haiku' }, SID);
+    const args = await launch({ model: 'haiku' }, SID, { CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_MODEL: null });
     expect(modelOf(args)).toBe('haiku');
     expect(args.filter((a) => a === '--model')).toHaveLength(1);
+  });
+
+  it('adds nothing on a CLI too old to be sure of it', async () => {
+    noteDetectedClaudeVersion('2.1.300');
+    try {
+      expect(await launch({}, SID, { CLAUDE_CONFIG_DIR: configDir, ANTHROPIC_MODEL: null })).not.toContain('--model');
+    } finally {
+      noteDetectedClaudeVersion('2.1.354');
+    }
   });
 
   it('adds nothing to a fresh turn without a model', async () => {

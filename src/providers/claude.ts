@@ -254,7 +254,8 @@ export class ClaudeAdapter extends ProviderAdapter {
     if (request.options?.model) {
       args.push('--model', request.options.model);
     } else if (cliSessionId) {
-      args.push('--model', resumeModel(buildSpawnEnv(undefined, context.bridgeEnv)));
+      const model = resumeModel(buildSpawnEnv(undefined, context.bridgeEnv), context.workingDir);
+      if (model !== null) args.push('--model', model);
     }
 
     // Thinking level (`options.effort`), on fresh and resumed turns alike:
@@ -2163,4 +2164,3 @@ function boundDenials(denials: unknown[]): unknown[] {
 
   return kept;
 }
-
