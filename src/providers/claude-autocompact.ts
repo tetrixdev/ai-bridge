@@ -21,13 +21,16 @@ import { join } from 'node:path';
  * compaction writes (13000). Read off Claude Code 2.1.323's bundle: the
  * effective window is `window - min(maxOutputTokens, 20000)` and the threshold
  * is `effective - 13000`. Together 33,000 for any model that may write 20K or
- * more: 400K compacts at 367K, 1M at 967K.
+ * more: 400K compacts at 367K, 1M at 967K. Unchanged in 2.1.345, checked
+ * against its own `get_context_usage` answer and by where it compacts.
  */
 export const COMPACT_OUTPUT_RESERVE_TOKENS = 20_000;
 export const COMPACT_SUMMARY_BUFFER_TOKENS = 13_000;
 
-/** The window "auto" means for a model with a 1M context window. */
+/** The window "auto" means for a model with a 1M context window (see autoWindow). */
 export const AUTO_WINDOW_FOR_1M_MODEL = 400_000;
+/** The smallest window the CLI takes: the environment is raised to it, a smaller setting is ignored. */
+export const MIN_AUTO_COMPACT_WINDOW = 100_000;
 const ONE_MILLION = 1_000_000;
 
 export type AutoCompactSource = 'auto' | 'setting' | 'env' | 'off';
@@ -83,16 +86,13 @@ function truthyEnv(value: string | undefined): boolean {
 }
 
 /**
- * A configured window: a positive whole number, or a string such as "400000",
- * "400k" or "1m". "auto" is returned as such; anything else as undefined
- * (treated as absent, as the CLI does with a value it cannot read).
+ * A token count written as text, as the environment and the CLI's notices do:
+ * "400000", "400k", "501.3k" or "1m". Anything else is undefined.
  */
-export function parseWindow(value: unknown): number | 'auto' | undefined {
-  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
-  if (typeof value !== 'string') return undefined;
+export function parseWindow(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
 
   const text = value.trim().toLowerCase().replace(/[_,]/g, '');
-  if (text === 'auto') return 'auto';
   const match = /^(\d+(?:\.\d+)?)([km]?)$/.exec(text);
   if (match === null) return undefined;
   const factor = match[2] === 'k' ? 1_000 : match[2] === 'm' ? 1_000_000 : 1;
@@ -101,20 +101,34 @@ export function parseWindow(value: unknown): number | 'auto' | undefined {
   return tokens > 0 ? tokens : undefined;
 }
 
+/**
+ * A window in a settings file: a whole number the CLI accepts, or "auto". The
+ * CLI ignores anything else there, a string such as "300k" included.
+ */
+function settingWindow(value: unknown): number | 'auto' | undefined {
+  if (value === 'auto') return 'auto';
+
+  return typeof value === 'number' && Number.isInteger(value) && value >= MIN_AUTO_COMPACT_WINDOW ? value : undefined;
+}
+
 /** A model id as settings name it: no `[1m]` suffix, no date stamp, lower case. */
 function modelKey(model: string): string {
   return model.trim().toLowerCase().replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '');
 }
 
-/** The window one settings file sets for this model: per-model first, then top level. */
-function windowFrom(settings: Record<string, unknown>, model: string | null): unknown {
+/**
+ * The window one settings file sets for this model: per-model first, then top
+ * level. "auto" for a model asks for the default; a top-level "auto" is the
+ * same as saying nothing, so a lower level's figure still counts.
+ */
+function windowFrom(settings: Record<string, unknown>, model: string | null): number | 'auto' | undefined {
   const perModel = settings['modelSettings'];
   if (model !== null && typeof perModel === 'object' && perModel !== null && !Array.isArray(perModel)) {
     const wanted = modelKey(model);
-    let loose: unknown;
+    let loose: number | 'auto' | undefined;
     for (const [key, entry] of Object.entries(perModel as Record<string, unknown>)) {
       if (typeof entry !== 'object' || entry === null) continue;
-      const value = (entry as Record<string, unknown>)['autoCompactWindow'];
+      const value = settingWindow((entry as Record<string, unknown>)['autoCompactWindow']);
       if (value === undefined) continue;
       if (key === model) return value;
       if (modelKey(key) === wanted && loose === undefined) loose = value;
@@ -122,7 +136,47 @@ function windowFrom(settings: Record<string, unknown>, model: string | null): un
     if (loose !== undefined) return loose;
   }
 
-  return settings['autoCompactWindow'];
+  const top = settingWindow(settings['autoCompactWindow']);
+
+  return top === 'auto' ? undefined : top;
+}
+
+/** The variables that decide compaction; a settings file's `env` block may set them too. */
+const COMPACT_ENV = ['CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT'];
+
+/** The environment as the CLI sees it: each settings file's `env` over the process's, highest level last. */
+function effectiveEnv(base: NodeJS.ProcessEnv, levels: Array<Record<string, unknown>>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of COMPACT_ENV) env[name] = base[name];
+  for (const settings of [...levels].reverse()) {
+    const block = settings['env'];
+    if (typeof block !== 'object' || block === null) continue;
+    for (const name of COMPACT_ENV) {
+      const value = (block as Record<string, unknown>)[name];
+      if (typeof value === 'string' || typeof value === 'number') env[name] = String(value);
+    }
+  }
+
+  return env;
+}
+
+/** CLAUDE_AUTOCOMPACT_PCT_OVERRIDE as a percentage, or null when it asks for nothing. */
+function pctOverride(env: NodeJS.ProcessEnv): number | null {
+  const pct = parseFloat(env['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'] ?? '');
+
+  return pct > 0 && pct <= 100 ? pct : null;
+}
+
+/**
+ * The window when nobody configured one. A model whose own window is 1M gets
+ * 400K. The whole model window counts for a smaller model, for a 200K model
+ * run at 1M (the CLI keeps `[1m]` in its id), and when a percentage override
+ * is set, which the CLI takes of the whole window.
+ */
+function autoWindow(model: string | null, modelWindow: number, env: NodeJS.ProcessEnv): number {
+  const whole = modelWindow < ONE_MILLION || model?.toLowerCase().endsWith('[1m]') === true || pctOverride(env) !== null;
+
+  return whole ? modelWindow : AUTO_WINDOW_FOR_1M_MODEL;
 }
 
 /**
@@ -137,8 +191,8 @@ export function thresholdFor(window: number, maxOutputTokens: number | null | un
   );
   const effective = window - reserve;
   const standard = effective - COMPACT_SUMMARY_BUFFER_TOKENS;
-  const pct = env['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'] !== undefined ? parseFloat(env['CLAUDE_AUTOCOMPACT_PCT_OVERRIDE']) : NaN;
-  const threshold = !Number.isNaN(pct) && pct > 0 && pct <= 100
+  const pct = pctOverride(env);
+  const threshold = pct !== null
     ? Math.min(Math.floor(effective * (pct / 100)), standard)
     : standard;
 
@@ -150,11 +204,13 @@ export function thresholdFor(window: number, maxOutputTokens: number | null | un
  * machine's settings, re-read on every call (a setting changed between turns
  * counts from the next one).
  *
- * Precedence, highest first: the environment, managed settings, the working
- * folder's `.claude/settings.local.json` and `.claude/settings.json`, then the
- * user's `settings.json`. At each level a `modelSettings.<model>` entry wins
- * over the top-level `autoCompactWindow`. "auto" or nothing at all is the
- * CLI's default: 400K for a 1M model, else the whole model window.
+ * Precedence, highest first: the environment (a settings file's `env` block
+ * included), managed settings, the working folder's
+ * `.claude/settings.local.json` and `.claude/settings.json`, then the user's
+ * `settings.json`. At each level a `modelSettings.<model>` entry wins over the
+ * top-level `autoCompactWindow`. Nothing at all is the CLI's default, see
+ * autoWindow. Every rule here was compared with what 2.1.345 answers to
+ * `get_context_usage` for the same settings.
  */
 export function resolveAutoCompact(inputs: AutoCompactInputs): AutoCompactState {
   try {
@@ -165,12 +221,10 @@ export function resolveAutoCompact(inputs: AutoCompactInputs): AutoCompactState 
 }
 
 function resolve(inputs: AutoCompactInputs): AutoCompactState {
-  const { env, model, modelWindow, workingDir } = inputs;
+  const { model, modelWindow, workingDir } = inputs;
   const off: AutoCompactState = { window: null, source: 'off', threshold: null };
 
-  if (truthyEnv(env['DISABLE_AUTO_COMPACT']) || truthyEnv(env['DISABLE_COMPACT'])) return off;
-
-  const configDir = env['CLAUDE_CONFIG_DIR'] || join(inputs.homeDir ?? homedir(), '.claude');
+  const configDir = inputs.env['CLAUDE_CONFIG_DIR'] || join(inputs.homeDir ?? homedir(), '.claude');
   const levels: Array<Record<string, unknown>> = [];
   for (const path of [
     inputs.managedSettingsPath ?? defaultManagedSettingsPath(),
@@ -180,6 +234,9 @@ function resolve(inputs: AutoCompactInputs): AutoCompactState {
     const settings = readJson(path);
     if (settings !== null) levels.push(settings);
   }
+
+  const env = effectiveEnv(inputs.env, levels);
+  if (truthyEnv(env['DISABLE_AUTO_COMPACT']) || truthyEnv(env['DISABLE_COMPACT'])) return off;
 
   // Whether compaction runs at all: the first level that says, else the
   // CLI's older global config file, else on.
@@ -191,7 +248,7 @@ function resolve(inputs: AutoCompactInputs): AutoCompactState {
     }
   }
   if (enabled === undefined) {
-    const legacy = readJson(env['CLAUDE_CONFIG_DIR'] ? join(env['CLAUDE_CONFIG_DIR'], '.claude.json') : join(inputs.homeDir ?? homedir(), '.claude.json'));
+    const legacy = readJson(inputs.env['CLAUDE_CONFIG_DIR'] ? join(inputs.env['CLAUDE_CONFIG_DIR'], '.claude.json') : join(inputs.homeDir ?? homedir(), '.claude.json'));
     if (typeof legacy?.['autoCompactEnabled'] === 'boolean') enabled = legacy['autoCompactEnabled'];
   }
   if (enabled === false) return off;
@@ -202,10 +259,10 @@ function resolve(inputs: AutoCompactInputs): AutoCompactState {
     : { window, source, threshold: thresholdFor(window, inputs.maxOutputTokens, env) });
 
   const fromEnv = parseWindow(env['CLAUDE_CODE_AUTO_COMPACT_WINDOW']);
-  if (typeof fromEnv === 'number') return finish(clamp(fromEnv), 'env');
+  if (fromEnv !== undefined) return finish(clamp(Math.max(fromEnv, MIN_AUTO_COMPACT_WINDOW)), 'env');
 
   for (const settings of levels) {
-    const value = parseWindow(windowFrom(settings, model));
+    const value = windowFrom(settings, model);
     if (value === undefined) continue;
     if (value === 'auto') break;
 
@@ -214,7 +271,21 @@ function resolve(inputs: AutoCompactInputs): AutoCompactState {
 
   if (modelWindow === null || modelWindow <= 0) return finish(null, 'auto');
 
-  return finish(modelWindow >= ONE_MILLION ? AUTO_WINDOW_FOR_1M_MODEL : modelWindow, 'auto');
+  return finish(autoWindow(model, modelWindow, env), 'auto');
+}
+
+/**
+ * The CLI's notice that it moved this conversation's default window up, because
+ * a large part of it (instructions, tools) cannot be compacted away: "Raised
+ * this conversation's auto-compact window from 400k to 501.3k tokens". It comes
+ * on every turn that reaches the default threshold, resumed ones included, and
+ * is the only place an ordinary turn's stream names the new window (2.1.345).
+ */
+function raisedWindowFrom(frame: Record<string, unknown>): number | null {
+  if (frame['subtype'] !== 'informational' || frame['tag'] !== 'auto_compact_window') return null;
+  const match = /\bto ([\d.,]+[km]?) tokens/i.exec(typeof frame['content'] === 'string' ? frame['content'] : '');
+
+  return parseWindow(match?.[1]) ?? null;
 }
 
 export interface Compaction {
@@ -272,6 +343,7 @@ function modelUsageOf(result: Record<string, unknown>, model: string | null): Re
  */
 export function createContextTracker() {
   let tokens: number | null = null;
+  let raisedWindow: number | null = null;
   const compactions: Compaction[] = [];
 
   return {
@@ -308,6 +380,7 @@ export function createContextTracker() {
 
         return true;
       }
+      if (type === 'system' && isMain(frame)) raisedWindow = raisedWindowFrom(frame) ?? raisedWindow;
 
       return false;
     },
@@ -321,7 +394,12 @@ export function createContextTracker() {
         // No request since the last compaction (or none at all): no figure,
         // so no `context`. A consumer keeps its last reading.
         if (tokens !== null) {
-          const auto = resolveAutoCompact({ ...settings, model, modelWindow, maxOutputTokens: num(usage?.['maxOutputTokens']) });
+          const maxOutputTokens = num(usage?.['maxOutputTokens']);
+          let auto = resolveAutoCompact({ ...settings, model, modelWindow, maxOutputTokens });
+          if (raisedWindow !== null && auto.source === 'auto' && auto.window !== null && raisedWindow > auto.window) {
+            const window = modelWindow !== null ? Math.min(raisedWindow, modelWindow) : raisedWindow;
+            auto = { window, source: 'auto', threshold: thresholdFor(window, maxOutputTokens, settings.env) };
+          }
           fields.context = {
             tokens,
             model_window: modelWindow,

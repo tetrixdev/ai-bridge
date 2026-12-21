@@ -147,6 +147,36 @@ describe('done.context', () => {
   });
 });
 
+describe('a window the CLI raised for this conversation', () => {
+  // As Claude Code 2.1.345 writes it.
+  const raised = (content = "Raised this conversation's auto-compact window from 400k to 501.3k tokens · /context to see why") => ({
+    type: 'system', subtype: 'informational', level: 'notice', tag: 'auto_compact_window', session_id: 's1', content,
+  });
+  const turn = (notice: unknown) => ({
+    lines: [
+      init,
+      assistant('m1', { input_tokens: 368_000 }),
+      notice,
+      assistant('m2', { input_tokens: 380_000 }),
+      result(zero),
+    ],
+  });
+
+  it('replaces the default window and its threshold', async () => {
+    const data = doneOf(await replay(turn(raised())));
+    expect(data['context']).toEqual({
+      tokens: 380_000, model_window: 1_000_000, auto_compact_window: 501_300, auto_compact_source: 'auto', threshold: 468_300,
+    });
+  });
+
+  it('never replaces a configured window, and an unreadable notice changes nothing', async () => {
+    const configured = doneOf(await replay(turn(raised()), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '450000' }));
+    expect(configured['context']).toMatchObject({ auto_compact_window: 450_000, auto_compact_source: 'env' });
+    const reworded = doneOf(await replay(turn(raised('The window is bigger now'))));
+    expect(reworded['context']).toMatchObject({ auto_compact_window: 400_000, threshold: 367_000 });
+  });
+});
+
 describe('done.compactions', () => {
   it('a /compact-only turn: one manual entry, and no context (post_tokens leaves out the fixed part)', async () => {
     const events = await replay({ lines: [init, boundary('manual', 26_541, 7_874), result(zero)] });
