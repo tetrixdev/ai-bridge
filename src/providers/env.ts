@@ -340,19 +340,60 @@ export function resolveBridgeEnv(
 
   // After the overrides, because the server may have switched background work off.
   if (mode.acceptsInput === true && backgroundTasksEnabled(values)) {
-    for (const key of ['BASH_DEFAULT_TIMEOUT_MS', 'BASH_MAX_TIMEOUT_MS']) {
-      if (!(key in values)) values[key] = String(INPUT_TURN_COMMAND_LIMIT_MS);
+    if (!('BASH_MAX_TIMEOUT_MS' in values)) values['BASH_MAX_TIMEOUT_MS'] = String(INPUT_TURN_COMMAND_LIMIT_MS);
+    // The CLI holds for the higher of the two, so the default must not undo a shorter maximum.
+    if (!('BASH_DEFAULT_TIMEOUT_MS' in values)) {
+      const max = positiveMs(values['BASH_MAX_TIMEOUT_MS']) ?? INPUT_TURN_COMMAND_LIMIT_MS;
+      values['BASH_DEFAULT_TIMEOUT_MS'] = String(Math.min(INPUT_TURN_COMMAND_LIMIT_MS, max));
     }
   }
 
   return { values, overridden, rejected };
 }
 
-/** The most one shell command may hold the assistant, in seconds, or null when the CLI's own limits apply. */
-function commandLimitSeconds(values: Record<string, string | null>): number | null {
-  const ms = Number(values['BASH_MAX_TIMEOUT_MS'] ?? NaN);
+/** A timeout value in milliseconds, or null when it is unset or not a positive number. */
+function positiveMs(value: string | null | undefined): number | null {
+  const ms = Number(value ?? NaN);
 
-  return Number.isFinite(ms) && ms > 0 ? ms / 1000 : null;
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/** The CLI's own timeouts for one shell command, where neither key is set. */
+const CLI_COMMAND_DEFAULT_MS = 120_000;
+const CLI_COMMAND_MAX_MS = 600_000;
+
+/** The timeouts the CLI applies, in ms. The maximum is the higher of the two keys (checked on 2.1.345). */
+function commandTimeouts(values: Record<string, string | null>): { default: number; max: number } {
+  const byDefault = positiveMs(values['BASH_DEFAULT_TIMEOUT_MS']) ?? CLI_COMMAND_DEFAULT_MS;
+
+  return { default: byDefault, max: Math.max(byDefault, positiveMs(values['BASH_MAX_TIMEOUT_MS']) ?? CLI_COMMAND_MAX_MS) };
+}
+
+/** The most one shell command may hold the assistant, in seconds, or null when no maximum was set. */
+function commandLimitSeconds(values: Record<string, string | null>): number | null {
+  return positiveMs(values['BASH_MAX_TIMEOUT_MS']) === null ? null : commandTimeouts(values).max / 1000;
+}
+
+/** The rule where no limit moves a command to the background: its timeout ends it. */
+function commandTimeoutRule(values: Record<string, string | null>, who: 'main' | 'helper'): string[] {
+  const own = commandTimeouts(values);
+  const cliOwn = own.default === CLI_COMMAND_DEFAULT_MS && own.max === CLI_COMMAND_MAX_MS;
+  const byDefault = describeSilenceBound(own.default / 1000);
+  const most = cliOwn ? '10' : describeSilenceBound(own.max / 1000);
+
+  return who === 'main'
+    ? [
+      `- **Every command is bounded by its timeout** (${byDefault} by default, ${most} at`,
+      "  most). A command that sits waiting for input burns that whole budget and then",
+      "  fails, so use the non-interactive form of every tool: `-y`, `--force`,",
+      "  `--no-input`.",
+    ]
+    : [
+      "- **Every command is bounded by its timeout** (when you set none, the tool's",
+      `  own: ${byDefault}, ${most} at most). A command that sits waiting for input burns`,
+      "  that whole budget and then fails, so use the non-interactive form of every",
+      "  tool: `-y`, `--force`, `--no-input`.",
+    ];
 }
 
 /** Does the resolved environment leave background shell work available? */
@@ -490,10 +531,7 @@ export function buildBridgeAddendum(
     "  outside this session**, started so that it does not depend on your process.",
     "  How to do that is specific to this machine: follow its own instructions, and",
     "  ask rather than improvise one.",
-    "- **Every command is bounded by its timeout** (2 minutes by default, 10 at",
-    "  most). A command that sits waiting for input burns that whole budget and then",
-    "  fails, so use the non-interactive form of every tool: `-y`, `--force`,",
-    "  `--no-input`.",
+    ...commandTimeoutRule(values, 'main'),
     "- **Subagents are the exception, and they are safe.** The process stays alive",
     "  until a subagent you spawned has finished, so delegating long work to one is",
     "  fine and is often the right move. Never end your turn claiming a result a",
@@ -600,12 +638,7 @@ function buildInputTurnAddendum(values: Record<string, string | null>, silenceSe
 function inputTurnTimeoutRule(values: Record<string, string | null>): string[] {
   const limit = commandLimitSeconds(values);
   if (limit === null || !backgroundTasksEnabled(values)) {
-    return [
-      "- **Every command is bounded by its timeout** (2 minutes by default, 10 at",
-      "  most). A command that sits waiting for input burns that whole budget and then",
-      "  fails, so use the non-interactive form of every tool: `-y`, `--force`,",
-      "  `--no-input`.",
-    ];
+    return commandTimeoutRule(values, 'main');
   }
 
   return [
@@ -689,12 +722,7 @@ export function buildHelperAddendum(
 function helperTimeoutRule(values: Record<string, string | null>): string[] {
   const limit = commandLimitSeconds(values);
   if (limit === null || !backgroundTasksEnabled(values)) {
-    return [
-      "- **Every command is bounded by its timeout** (when you set none, the tool's",
-      "  own: 2 minutes, 10 at most). A command that sits waiting for input burns",
-      "  that whole budget and then fails, so use the non-interactive form of every",
-      "  tool: `-y`, `--force`, `--no-input`.",
-    ];
+    return commandTimeoutRule(values, 'helper');
   }
 
   return [
