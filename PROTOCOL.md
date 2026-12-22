@@ -2398,6 +2398,15 @@ to update the bridge. Bridges follow the server's version by themselves
 - `_meta.ui.visibility` (default `["model", "app"]`): a tool without `"model"`
   is not offered to the CLI and is refused if called by name; a tool without
   `"app"` is refused to a view.
+- Each is offered with `_meta["anthropic/alwaysLoad"]: false` added, which
+  Claude Code reads per tool: it names the tool to the model and loads the
+  definition through its tool search when the model wants it, so a large
+  upstream costs a list of names, and a tool that changes between turns leaves
+  the prompt cache alone. The server's tools and `bridge__attach_file` stay
+  loaded in full. An upstream set to `always_load: true` (an imported one: with
+  Claude Code's own `"alwaysLoad": true`) is offered as before, and a tool whose
+  server sets the key itself keeps the server's value. Codex, Gemini and older
+  Claude Code versions ignore the key.
 - The model gets the text content only (or the JSON of `structuredContent` when
   there is no text). The whole `CallToolResult` goes to the host in
   `tool_result.ui.result`, never into the turn.
@@ -3136,7 +3145,7 @@ The protocol version is exchanged during handshake (`hello.version`). The server
 
 **Helper activity does not bump the version either.** `parent_tool_use_id` on `block_start` and `tool_result`, the `task` stream event and `done.subagent_stats` are additive: absent means what it always meant, and a consumer ignores an event it does not know.
 
-**The context figures do not bump the version.** `done.context` and `done.compactions` are additive: absent means the bridge did not say, and a consumer ignores fields it does not know.
+**The context figures, the command limit and deferred upstream tools do not bump the version.** `done.context` and `done.compactions` are additive: absent means the bridge did not say, and a consumer ignores fields it does not know. The 2-minute limit on one shell command is a `bridge_env` default for a turn with `accepts_input`, which a server overrides or removes the way it does every other default, and the notification grace counting idle time only changes no frame. Keeping upstream tools behind Claude's tool search changes what the CLI is offered, not what crosses the connection.
 
 **Reporting a background command's output does not bump the version.** The `output` phase of the `task` event and its `output_bytes` are additive: a consumer that does not know the phase leaves the task as it was, and a server that ends silent turns by received frames simply has its clock reset by them, as by any stream event.
 
