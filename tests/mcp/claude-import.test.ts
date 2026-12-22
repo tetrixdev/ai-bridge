@@ -97,6 +97,24 @@ describe('readClaudeUserServers', () => {
     expect(JSON.stringify(got.skipped)).not.toContain('SECRET_SOURCE');
   });
 
+  it("keeps Claude Code's own alwaysLoad, and leaves out an entry whose alwaysLoad is not a boolean", () => {
+    const p = configFile({
+      mcpServers: {
+        full: { command: 'x', alwaysLoad: true },
+        remote: { type: 'http', url: 'https://h.example/mcp', alwaysLoad: true },
+        searched: { command: 'x', alwaysLoad: false },
+        odd: { command: 'x', alwaysLoad: 'yes' },
+      },
+    });
+    const got = readClaudeUserServers(p);
+    expect(got.servers).toEqual({
+      full: { command: 'x', always_load: true, redact_literals: true },
+      remote: { url: 'https://h.example/mcp', always_load: true, redact_literals: true },
+      searched: { command: 'x', redact_literals: true },
+    });
+    expect(got.skipped).toEqual([{ name: 'odd', reason: 'alwaysLoad is not true or false' }]);
+  });
+
   it('is no servers when the file or the key is missing', () => {
     expect(readClaudeUserServers('/nonexistent/.claude.json').servers).toEqual({});
     expect(readClaudeUserServers(configFile({ numStartups: 3 })).servers).toEqual({});

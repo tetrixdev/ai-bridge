@@ -182,8 +182,11 @@ ai-bridge --server wss://... --allow-dir ~/work --mcp-from-claude
   url with credentials in it; a url without `"type": "http"`; `headersHelper`
   or Claude Code's own `oauth` settings, which only Claude Code acts on; a name
   an upstream cannot have; the name
-  `bridge`, which is the bridge's own; and a name the `--mcp-upstreams` file
-  also uses, where the file wins.
+  `bridge`, which is the bridge's own; an `alwaysLoad` that is not `true` or
+  `false`; and a name the `--mcp-upstreams` file also uses, where the file wins.
+- **Tool search:** like any upstream, an imported server's tools are kept
+  behind Claude's tool search (`always_load`, above). Claude Code's own
+  `"alwaysLoad": true` on the entry carries over as `always_load: true`.
 - **A file the bridge cannot read as JSON** is logged as an error and the
   bridge starts without these servers; it does not stop.
 - **Per bridge.** Several bridges on one machine, for different web

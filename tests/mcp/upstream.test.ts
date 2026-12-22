@@ -285,6 +285,8 @@ describe('UpstreamHub over stdio', () => {
       await hub.callFromModel('fx__add_tool_silently', {});
       await until(() => hub!.owns('fx__silent'), 'the background refresh');
       expect(changes).toBe(before + 1);
+      // A tool that arrives on a refresh is kept behind the tool search like the rest.
+      expect(hub.definitions().find((d) => d.name === 'fx__silent')!._meta).toMatchObject({ 'anthropic/alwaysLoad': false });
     });
 
     it('never refreshes with tools_refresh_ms 0', async () => {

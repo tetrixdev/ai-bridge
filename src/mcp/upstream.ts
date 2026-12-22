@@ -398,7 +398,6 @@ function resourceUriOf(meta: unknown): string | null {
   return typeof uri === 'string' && uri.startsWith('ui://') ? uri : null;
 }
 
-/** Spec default when absent: ["model", "app"]. */
 /**
  * A tool's `_meta` with the loading choice added. The server's own per-tool value
  * wins: it knows its tools best. Otherwise `always_load` decides; deferred is the
@@ -410,6 +409,7 @@ export function withLoading(meta: Record<string, unknown> | undefined, alwaysLoa
   return { ...(meta ?? {}), [ALWAYS_LOAD_META]: false };
 }
 
+/** Spec default when absent: ["model", "app"]. */
 export function visibility(meta: unknown): string[] {
   const v = (meta as { ui?: { visibility?: unknown } } | undefined)?.ui?.visibility;
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : ['model', 'app'];
