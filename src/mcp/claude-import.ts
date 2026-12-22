@@ -23,7 +23,11 @@
  *     environment, the bridge does not guess at one;
  *   - credentials in the url, or a url that is not http(s);
  *   - `headersHelper` or `oauth`, which only Claude Code itself acts on;
- *   - a url without `type: "http"` (Claude Code allows a missing type only for stdio).
+ *   - a url without `type: "http"` (Claude Code allows a missing type only for stdio);
+ *   - an `alwaysLoad` that is not true or false.
+ *
+ * Claude Code's own `alwaysLoad: true` on an entry becomes `always_load`, so a
+ * server the operator has Claude load in full is loaded in full here too.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -66,6 +70,10 @@ const EXPANSION = /\$\{[^}]*\}/;
 function convert(raw: unknown): UpstreamConfig | string {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'not an object';
   const c = raw as Record<string, unknown>;
+  // Claude Code's own per-server switch, so a server it always loads stays always loaded here.
+  const alwaysLoad = c['alwaysLoad'];
+  if (alwaysLoad !== undefined && typeof alwaysLoad !== 'boolean') return 'alwaysLoad is not true or false';
+  const loading = alwaysLoad === true ? { always_load: true } : {};
   // Claude Code allows a missing type only for stdio.
   if (c['type'] === undefined && c['url'] !== undefined) return 'a url without "type": "http"';
   const type = c['type'] ?? 'stdio';
@@ -82,6 +90,7 @@ function convert(raw: unknown): UpstreamConfig | string {
       command: c['command'],
       ...(args.length ? { args: args as string[] } : {}),
       ...(Object.keys(env).length ? { env } : {}),
+      ...loading,
       redact_literals: true,
     };
   }
@@ -102,6 +111,7 @@ function convert(raw: unknown): UpstreamConfig | string {
     return {
       url: c['url'],
       ...(Object.keys(headers).length ? { headers } : {}),
+      ...loading,
       redact_literals: true,
     };
   }

@@ -57,6 +57,7 @@ servers is accepted too):
 | `timeout_ms` | both | Per request (a tool call, a resource read). Default `60000`. |
 | `connect_timeout_ms` | both | Starting and initializing. Default `30000`. |
 | `tools_refresh_ms` | both | **Milliseconds** (`60000` = one minute). While connected, the server's tool list is re-read in the background this often, so tools it added or withdrew (for example after a permission change) show without a reconnect: in the first turn after the next read, so up to one interval later. No turn waits for it; a failed read keeps the stored list and is tried again next time. For servers that decide per user which tools they offer and never send `tools/list_changed`. Default `60000`; `0` = only on connect and on `tools/list_changed`; otherwise `5000` (5 seconds) to `86400000` (1 day), anything else is refused at start. |
+| `always_load` | both | `true` to send this server's tools to Claude in full on every request. Default `false`: each tool is marked `_meta["anthropic/alwaysLoad"] = false`, so Claude announces it by name and loads it through its tool search when the model wants it. A remote server can offer a hundred tools or more, which as full definitions were the largest part of a new session, and any change to one of them (a tool added, a description edited) rewrote the whole prompt cache on the next turn; a deferred tool costs a name and changes nothing cached. A tool whose server sets that `_meta` key itself keeps the server's choice. Codex and Gemini ignore it. Anything but `true` or `false` is refused at start. |
 
 ## Secrets
 
@@ -181,8 +182,11 @@ ai-bridge --server wss://... --allow-dir ~/work --mcp-from-claude
   url with credentials in it; a url without `"type": "http"`; `headersHelper`
   or Claude Code's own `oauth` settings, which only Claude Code acts on; a name
   an upstream cannot have; the name
-  `bridge`, which is the bridge's own; and a name the `--mcp-upstreams` file
-  also uses, where the file wins.
+  `bridge`, which is the bridge's own; an `alwaysLoad` that is not `true` or
+  `false`; and a name the `--mcp-upstreams` file also uses, where the file wins.
+- **Tool search:** like any upstream, an imported server's tools are kept
+  behind Claude's tool search (`always_load`, above). Claude Code's own
+  `"alwaysLoad": true` on the entry carries over as `always_load: true`.
 - **A file the bridge cannot read as JSON** is logged as an error and the
   bridge starts without these servers; it does not stop.
 - **Per bridge.** Several bridges on one machine, for different web

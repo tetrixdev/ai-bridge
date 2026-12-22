@@ -157,6 +157,8 @@ export async function runInputTurn(opts: {
   requestTimeoutSeconds?: number;
   /** How long a waiting helper may take to be resumed; the adapter's own (30 s) by default. */
   helperResumeWindowMs?: number;
+  /** How long the turn waits for the CLI to answer a finished background task; the adapter's own (10 s) by default. */
+  notificationTurnGraceMs?: number;
 }): Promise<InputTurn> {
   const scratch = mkdtempSync(join(tmpdir(), 'input-turn-'));
   const stepsPath = join(scratch, 'steps.json');
@@ -168,6 +170,10 @@ export async function runInputTurn(opts: {
   class StandIn extends ClaudeAdapter {
     protected override helperResumeWindowMs(): number {
       return opts.helperResumeWindowMs ?? super.helperResumeWindowMs();
+    }
+
+    protected override notificationTurnGraceMs(): number {
+      return opts.notificationTurnGraceMs ?? super.notificationTurnGraceMs();
     }
 
     protected override spawnCli(
