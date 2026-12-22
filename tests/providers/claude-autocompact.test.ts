@@ -97,6 +97,15 @@ describe('resolveAutoCompact', () => {
     expect(resolveFor({ CLAUDE_CODE_AUTO_COMPACT_WINDOW: '900000' }, 'claude-haiku-4-5', 200_000).window).toBe(200_000);
   });
 
+  it("reads the user's files under the CLI's own HOME, or CLAUDE_CONFIG_DIR", () => {
+    write(userSettings(), { autoCompactWindow: 250_000 });
+    const viaEnv = (env: NodeJS.ProcessEnv) => resolveAutoCompact({ model: 'claude-sonnet-5', modelWindow: 1_000_000, env, workingDir: work, managedSettingsPath: managed });
+    expect(viaEnv({ HOME: home })).toMatchObject({ window: 250_000, source: 'setting' });
+    expect(viaEnv({ HOME: root, CLAUDE_CONFIG_DIR: join(home, '.claude') })).toMatchObject({ window: 250_000, source: 'setting' });
+    write(join(home, '.claude.json'), { autoCompactEnabled: false });
+    expect(viaEnv({ HOME: home })).toMatchObject({ source: 'off' });
+  });
+
   it('managed > local > project > user', () => {
     write(userSettings(), { autoCompactWindow: 100_000 });
     expect(resolveFor()).toMatchObject({ window: 100_000, source: 'setting' });

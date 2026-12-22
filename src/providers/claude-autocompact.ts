@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { settingsFiles } from './claude-model.js';
 
 /**
  * How full the conversation's context is, and where the CLI compacts it.
@@ -57,14 +58,6 @@ export interface AutoCompactInputs {
   /** Overrides for tests. */
   homeDir?: string;
   managedSettingsPath?: string;
-}
-
-/** Where the managed (policy) settings live on this platform. */
-function defaultManagedSettingsPath(): string {
-  if (process.platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
-  if (process.platform === 'win32') return 'C:\\Program Files\\ClaudeCode\\managed-settings.json';
-
-  return '/etc/claude-code/managed-settings.json';
 }
 
 function readJson(path: string): Record<string, unknown> | null {
@@ -224,13 +217,12 @@ function resolve(inputs: AutoCompactInputs): AutoCompactState {
   const { model, modelWindow, workingDir } = inputs;
   const off: AutoCompactState = { window: null, source: 'off', threshold: null };
 
-  const configDir = inputs.env['CLAUDE_CONFIG_DIR'] || join(inputs.homeDir ?? homedir(), '.claude');
+  // The same files, in the same order, as the resumed turn's model (claude-model.ts).
+  const homeEnv = inputs.homeDir !== undefined ? { ...inputs.env, HOME: inputs.homeDir } : inputs.env;
+  const paths = settingsFiles(homeEnv, workingDir || null);
+  if (inputs.managedSettingsPath !== undefined) paths[0] = inputs.managedSettingsPath;
   const levels: Array<Record<string, unknown>> = [];
-  for (const path of [
-    inputs.managedSettingsPath ?? defaultManagedSettingsPath(),
-    ...(workingDir ? [join(workingDir, '.claude', 'settings.local.json'), join(workingDir, '.claude', 'settings.json')] : []),
-    join(configDir, 'settings.json'),
-  ]) {
+  for (const path of paths) {
     const settings = readJson(path);
     if (settings !== null) levels.push(settings);
   }
@@ -248,7 +240,8 @@ function resolve(inputs: AutoCompactInputs): AutoCompactState {
     }
   }
   if (enabled === undefined) {
-    const legacy = readJson(inputs.env['CLAUDE_CONFIG_DIR'] ? join(inputs.env['CLAUDE_CONFIG_DIR'], '.claude.json') : join(inputs.homeDir ?? homedir(), '.claude.json'));
+    const configDir = homeEnv['CLAUDE_CONFIG_DIR']?.trim();
+    const legacy = readJson(join(configDir || homeEnv['HOME']?.trim() || homedir(), '.claude.json'));
     if (typeof legacy?.['autoCompactEnabled'] === 'boolean') enabled = legacy['autoCompactEnabled'];
   }
   if (enabled === false) return off;
