@@ -326,10 +326,10 @@ This bridge implements [upstream sign-in (OAuth)](#upstream-sign-in-oauth). Abse
 #### Additive field: `cli_auth`
 
 ```json
-{ "type": "hello", "...": "...", "cli_auth": { "revision": 1 } }
+{ "type": "hello", "...": "...", "cli_auth": { "revision": 2 } }
 ```
 
-This bridge runs the CLI's own sign-in on request and relays its link and code ([Signing in the CLI](#signing-in-the-cli)). Absent from a bridge that predates it: a server must not send it `cli_auth_start`, `cli_auth_code` or `cli_auth_cancel`, and tells the person to sign in on the machine itself.
+This bridge runs the CLI's own sign-in on request and relays its link and code ([Signing in the CLI](#signing-in-the-cli)). Absent from a bridge that predates it: a server must not send it `cli_auth_start`, `cli_auth_code` or `cli_auth_cancel`, and tells the person to sign in on the machine itself. Revision 2 adds the sign-in for a year (`cli_auth_start.method: "token"`) and `cli_auth_sign_out`; a server sends neither to a revision 1 bridge.
 
 #### Additive field: `providers[].signed_in`
 
@@ -338,6 +338,14 @@ This bridge runs the CLI's own sign-in on request and relays its link and code (
 ```
 
 Whether the CLI is signed in: `true`, `false`, or `null` when the bridge cannot tell. Claude only, read from `claude auth status --json` (which exits 1 when nobody is signed in); a long-lived token counts as signed in. Checked at every detection (startup, after each handshake) and after every sign-in attempt; a change is sent as `providers_update`. Absent from a bridge that predates it and for the other CLIs: a server treats that as unknown.
+
+#### Additive fields: `providers[].auth_method`, `providers[].auth_expires_at`
+
+```json
+{ "name": "claude", "...": "...", "signed_in": true, "auth_method": "token", "auth_expires_at": "2027-12-23T10:00:00Z" }
+```
+
+How the CLI is signed in (Claude only, cli_auth revision 2): `login` (its own sign-in), `token` (a long-lived key from the bridge's token file or the environment) or `null` (not signed in, or the bridge cannot tell). `auth_expires_at` (ISO 8601 UTC) is set for a key the bridge saved itself: saved plus 365 days, the bridge's own count, since Claude does not report it. `null` for a key it did not save. A change to either is sent as `providers_update`.
 
 #### Additive field: `space_files`
 
@@ -2833,7 +2841,7 @@ hop should be local or https and kept out of request recorders.
 
 ## Signing in the CLI
 
-The CLI's own sign-in, started from the web application by the person whose account it is, and relayed by the bridge: the link out, the code back, the result. The pattern is the one of [upstream sign-in](#upstream-sign-in-oauth). Revision 1 supports Claude only.
+The CLI's own sign-in, started from the web application by the person whose account it is, and relayed by the bridge: the link out, the code back, the result. The pattern is the one of [upstream sign-in](#upstream-sign-in-oauth). Revision 1 supports Claude only. Revision 2 adds a sign-in for a year and signing out.
 
 The bridge runs `claude auth login` in its own user and with its own configuration. Without a terminal, Claude prints a link and reads the code that the person gets at the end of the sign-in page from standard input. The bridge passes the link to the server and the code to Claude, unchanged (a code contains a `#`). What Claude stores after a sign-in stays on the machine, where Claude keeps it: no credential travels over the connection.
 
@@ -2848,10 +2856,12 @@ Rules the bridge holds:
 ### Server → Bridge: `cli_auth_start`
 
 ```json
-{ "type": "cli_auth_start", "provider": "claude", "attempt": "cla-1f2e3d" }
+{ "type": "cli_auth_start", "provider": "claude", "attempt": "cla-1f2e3d", "method": "token" }
 ```
 
 `attempt` is the server's id for this attempt (1 to 128 characters); every later frame of the attempt carries it. A provider other than `claude` is answered `not_supported`.
+
+`method` (revision 2) is `login` (absent means `login`: `claude auth login`) or `token`: `claude setup-token`, a sign-in for about a year. Claude runs that one only in a terminal, so the bridge gives it a pseudo-terminal of its own (`script` on Linux and macOS); where it has none it answers `not_supported`. The key Claude prints at the end is written into the bridge's token file (`--claude-env`, else `~/.ai-bridge/claude-token.env`, 0600) and never leaves the machine: it is not in any frame, log line or error. An earlier key is replaced only once the new one was caught completely, from a command that ended cleanly or stayed open after printing it. Any other `method` is answered `not_supported`.
 
 ### Bridge → Server: `cli_auth_required`
 
@@ -2885,6 +2895,14 @@ The code the person copied from the sign-in page, written to the CLI's standard 
 ```
 
 Stops the attempt; answered `cancelled`. A cancel for no running attempt is ignored.
+
+### Server → Bridge: `cli_auth_sign_out`
+
+```json
+{ "type": "cli_auth_sign_out", "provider": "claude", "attempt": "cla-9a8b7c" }
+```
+
+Revision 2. Signs the CLI out on this machine: the active line of the token file is emptied and its record removed, and `claude auth logout` ends the CLI's own sign-in. Answered with one `cli_auth_result` (`ok: true` when the CLI reports no sign-in afterwards, else `failed`), followed by a `providers_update`. Refused `already_running` while a sign-in attempt runs.
 
 ---
 
@@ -3182,6 +3200,7 @@ What happens:
 - The bridge runs the unmodified `claude` installed on the machine, with its own sign-in command. Claude makes the link, talks to Anthropic and gets the credential.
 - The person opens Claude's link in their own browser and does every step at Anthropic there.
 - The one-time code Anthropic shows them passes through the web application and the bridge on its way to Claude. It is used once, never logged and not kept.
+- With the sign-in for a year, `claude setup-token` prints a key on a terminal instead of storing it. The bridge reads it there and writes it to a file on the machine that only that user can read, for the Claude Code on that machine. The person could do the same by hand (`--claude-env`). It is the one credential the bridge itself stores, and it is therefore the part of this that sits closest to the line Anthropic draws; a web application that wants to stay further from it offers `method: "login"` only.
 
 What must not happen:
 

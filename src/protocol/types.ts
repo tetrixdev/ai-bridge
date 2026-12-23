@@ -43,6 +43,10 @@ export interface ProviderCapability {
   models?: ModelInfo[];
   /** Whether the CLI is signed in: true, false, or null when the bridge cannot tell. Claude only. */
   signed_in?: boolean | null;
+  /** How it is signed in: its own sign-in, a long-lived key, or null (cli_auth revision 2). */
+  auth_method?: 'login' | 'token' | null;
+  /** ISO 8601 UTC end of a key the bridge saved itself (saved + 365 days), else null. */
+  auth_expires_at?: string | null;
 }
 
 /** A tool definition following JSON Schema for parameters. */
@@ -1393,6 +1397,8 @@ export interface CliAuthStartMessage {
   type: 'cli_auth_start';
   provider: string;
   attempt: string;
+  /** Revision 2: `token` is the sign-in for a year; absent means `login`. */
+  method?: 'login' | 'token';
 }
 
 /** The code the person got at the end of the sign-in, written to the CLI unchanged. */
@@ -1409,10 +1415,18 @@ export interface CliAuthCancelMessage {
   attempt: string;
 }
 
+/** Revision 2: sign the CLI out on this machine, its key and its own sign-in. */
+export interface CliAuthSignOutMessage {
+  type: 'cli_auth_sign_out';
+  provider: string;
+  attempt: string;
+}
+
 export type ServerToBridgeMessage =
   | CliAuthStartMessage
   | CliAuthCodeMessage
   | CliAuthCancelMessage
+  | CliAuthSignOutMessage
   | StreamAckMessage
   | UpstreamAuthStartMessage
   | UpstreamAuthCodeMessage

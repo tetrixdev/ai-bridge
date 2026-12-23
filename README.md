@@ -156,6 +156,16 @@ Claude uses its own sign-in, so you can set up the file before you have tokens.
 Usage figures follow the token in use; if Anthropic will not report usage for a
 long-lived token, the bridge reports none rather than another account's.
 
+**Signing in for a year from the web application.** A server that speaks
+`cli_auth` revision 2 can ask the bridge to run `claude setup-token` for the
+person whose machine it is (PROTOCOL.md, "Signing in the CLI"; decision 0030).
+The person opens Claude's link in their own browser and pastes the code back in
+the application; the bridge runs the command in a pseudo-terminal of its own
+(`script`, Linux and macOS) and writes the key into the token file above (the
+`--claude-env` file, else `~/.ai-bridge/claude-token.env`), with a record beside
+it of when it ends. The key never leaves the machine. Signing out from the
+application empties that slot and runs `claude auth logout`.
+
 **Two Claude accounts on the CLI's own sign-in.** Where Claude is signed in
 interactively (`~/.claude/.credentials.json`) rather than by token, keep one
 profile per account and swap the sign-in:

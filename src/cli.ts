@@ -12,7 +12,7 @@
 
 import { readUpstreamConfig } from './mcp/upstream.js';
 import { claudeConfigPath, withClaudeServers } from './mcp/claude-import.js';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +31,7 @@ import { buildAllowedRoots, type AllowedRoot } from './workspace/allowlist.js';
 import { resolveApiOrigin } from './attachments/origin.js';
 import { enrol, type EngramConfig } from './local/engram.js';
 import { listClaudeLogins, runningClaudeProcesses, saveClaudeLogin, useClaudeLogin } from './providers/claude-login.js';
-import { CLAUDE_TOKEN_KEY, listClaudeTokens, loadClaudeToken, useClaudeToken, useClaudeTokenFile } from './providers/claude-token.js';
+import { CLAUDE_TOKEN_KEY, defaultClaudeTokenFile, listClaudeTokens, loadClaudeToken, useClaudeToken, useClaudeTokenFile } from './providers/claude-token.js';
 import { registerSecretCommands } from './secrets/cli.js';
 import { defaultSecretsDir } from './secrets/store.js';
 import { installBridge, listBridges, pathsFor, readEnvFile, uninstallBridge } from './service/index.js';
@@ -330,11 +330,13 @@ program
     // without a restart); what it yields is said out loud whenever it changes,
     // because a service that silently lost its token answers every question
     // with "Not logged in" and nothing on the machine says why.
-    if (opts.claudeEnv) {
+    // Without --claude-env, the file a sign-in for a year from the browser wrote (decision 0030).
+    const claudeTokenPath = opts.claudeEnv || (existsSync(defaultClaudeTokenFile()) ? defaultClaudeTokenFile() : undefined);
+    if (claudeTokenPath) {
       if (process.env[CLAUDE_TOKEN_KEY]) {
         log.info('Claude signs in with CLAUDE_CODE_OAUTH_TOKEN from the environment; --claude-env not read');
       } else {
-        useClaudeTokenFile(opts.claudeEnv, (outcome) => {
+        useClaudeTokenFile(claudeTokenPath, (outcome) => {
           if (outcome.status === 'loaded') log.info(`Claude signs in with the long-lived token "${outcome.name}"`, { file: outcome.path });
           else if (outcome.status === 'too_open') log.warn(`not using ${outcome.path}: others can read it (mode ${outcome.mode}). chmod 600 it; until then Claude uses its own sign-in, if any`);
           else if (outcome.status === 'unknown_active') log.warn(`${outcome.path} makes "${outcome.name}" active but has no line for it; Claude uses its own sign-in, if any`);

@@ -1663,6 +1663,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       case 'cli_auth_start':
       case 'cli_auth_code':
       case 'cli_auth_cancel':
+      case 'cli_auth_sign_out':
         this.cliAuth.handle(message);
         break;
       case 'secret_list':
@@ -2303,7 +2304,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     const signature = (list: ProviderCapability[]): string =>
       list
         .filter((p) => p.available)
-        .map((p) => `${p.name}:${String(p.signed_in ?? '')}`)
+        .map((p) => `${p.name}:${String(p.signed_in ?? '')}:${p.auth_method ?? ''}:${p.auth_expires_at ?? ''}`)
         .sort()
         .join(',');
 

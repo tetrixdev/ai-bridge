@@ -22,7 +22,8 @@
  * a person can still override the file for one run.
  */
 import { randomBytes } from 'node:crypto';
-import { chmodSync, chownSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 export const CLAUDE_TOKEN_KEY = 'CLAUDE_CODE_OAUTH_TOKEN';
@@ -178,6 +179,23 @@ export function applyClaudeToken(env: NodeJS.ProcessEnv): ClaudeTokenOutcome | n
   return outcome;
 }
 
+/** Start reading `path` for every run, keeping the reporter set at start. */
+export function adoptClaudeTokenFile(path: string): void {
+  configuredFile = path;
+  lastReported = null;
+  applyClaudeToken({});
+}
+
+/** The token file runs read now, or null when none is configured. */
+export function configuredClaudeTokenFile(): string | null {
+  return configuredFile;
+}
+
+/** Where a key the bridge saves itself goes when no `--claude-env` names a file. */
+export function defaultClaudeTokenFile(): string {
+  return join(process.env['AI_BRIDGE_DATA_DIR'] ?? join(homedir(), '.ai-bridge'), 'claude-token.env');
+}
+
 /** The token the next Claude run would get, or null: the environment's, else
  *  the file's active one. For asking about that account (usage), never logged. */
 export function currentClaudeToken(): string | null {
@@ -278,4 +296,89 @@ export function writePrivateFile(path: string, text: string): void {
     rmSync(tmp, { force: true });
     throw err;
   }
+}
+
+/* ------------------------- keys the bridge saves itself ------------------------- */
+
+export interface ClaudeTokenRecord {
+  /** ISO 8601 UTC. */
+  saved_at: string;
+  /** ISO 8601 UTC: saved plus 365 days, the bridge's own count. */
+  expires_at: string;
+}
+
+/** The record beside a token file: when its key was saved and when it ends. Never a key. */
+export function claudeTokenRecordPath(path: string): string {
+  return `${path}.meta.json`;
+}
+
+function lineKey(name: string): string {
+  return name === DEFAULT_TOKEN_NAME ? CLAUDE_TOKEN_KEY : `${CLAUDE_TOKEN_KEY}_${name.toUpperCase()}`;
+}
+
+/** The file's text with the slot runs use set to `value`, keeping every other line. */
+function withActiveSlot(text: string, value: string): string {
+  const file = parseClaudeTokenFile(text);
+  const name = file.active || DEFAULT_TOKEN_NAME;
+  const key = lineKey(name);
+  const lines = text === '' ? [] : text.split('\n');
+  let replaced = false;
+  const out = lines.map((raw) => {
+    const pair = pairOf(raw);
+    if (replaced || !pair || pair[0] !== key) return raw;
+    replaced = true;
+    return `${key}=${value}`;
+  });
+  if (!replaced) {
+    if (out.length && out.at(-1) === '') out.splice(out.length - 1, 0, `${key}=${value}`);
+    else out.push(`${key}=${value}`);
+  }
+  const joined = out.join('\n');
+  return joined.endsWith('\n') ? joined : `${joined}\n`;
+}
+
+function currentText(path: string): string {
+  const read = readPrivate(path);
+  if ('text' in read) return read.text;
+  if (read.status === 'too_open') throw new Error(`${path} can be read by others (mode ${read.mode})`);
+  if (!/ENOENT/.test(read.reason)) throw new Error(`cannot read ${path}`);
+  return '';
+}
+
+/**
+ * Put `token` in the slot runs use and write the record beside it. Creates the
+ * file (and its folder, 0700) when there is none. The key is never returned,
+ * logged or put in an error.
+ */
+export function saveClaudeToken(path: string, token: string, now: Date = new Date()): ClaudeTokenRecord {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writePrivateFile(path, withActiveSlot(currentText(path), token));
+  const record: ClaudeTokenRecord = {
+    saved_at: iso(now),
+    expires_at: iso(new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000)),
+  };
+  writePrivateFile(claudeTokenRecordPath(path), `${JSON.stringify(record)}\n`);
+  return record;
+}
+
+/** Empty the slot runs use and remove its record. A file that is not there is fine. */
+export function clearClaudeToken(path: string): void {
+  if (existsSync(path)) writePrivateFile(path, withActiveSlot(currentText(path), ''));
+  rmSync(claudeTokenRecordPath(path), { force: true });
+}
+
+/** The record of the key the bridge saved, or null when there is none or it is unreadable. */
+export function readClaudeTokenRecord(path: string): ClaudeTokenRecord | null {
+  try {
+    const parsed = JSON.parse(readFileSync(claudeTokenRecordPath(path), 'utf8')) as Partial<ClaudeTokenRecord>;
+    return typeof parsed.saved_at === 'string' && typeof parsed.expires_at === 'string'
+      ? { saved_at: parsed.saved_at, expires_at: parsed.expires_at }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function iso(date: Date): string {
+  return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
 }

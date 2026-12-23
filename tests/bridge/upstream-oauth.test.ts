@@ -122,9 +122,9 @@ describe('handshake', () => {
     expect(frames.find((f) => f['type'] === 'hello')!['mcp_upstream_auth']).toEqual({ revision: 1 });
   });
 
-  it('hello carries cli_auth revision 1, and a cli_auth_start for another CLI is not_supported', async () => {
+  it('hello carries cli_auth revision 2, and a cli_auth_start for another CLI is not_supported', async () => {
     await start();
-    expect(frames.find((f) => f['type'] === 'hello')!['cli_auth']).toEqual({ revision: 1 });
+    expect(frames.find((f) => f['type'] === 'hello')!['cli_auth']).toEqual({ revision: 2 });
     socket.send(JSON.stringify({ type: 'cli_auth_start', provider: 'gemini', attempt: 'a1' }));
     expect(await waitFor((f) => f['type'] === 'cli_auth_result', 'cli_auth_result')).toEqual({
       type: 'cli_auth_result', provider: 'gemini', attempt: 'a1', ok: false, reason: 'not_supported',
