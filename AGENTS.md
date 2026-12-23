@@ -116,7 +116,7 @@ Node 22 or newer (CI runs 22 and 24).
 - 0026 Releases publish to npm by trusted publishing (OIDC, npm 11, no `NPM_TOKEN`); the trusted publisher on npmjs.com names `ci.yml`.
 - 0027 Codex turns run on `codex exec --json` with the prompt on stdin; only `usage_request` asks `codex app-server`.
 - 0028 `--mcp-from-claude`: Claude Code's user-scope MCP servers join the upstreams, per bridge, off unless the operator opts in.
-- 0029 `resolved_models` is asked of Claude Code itself with two control requests and no message; hooks off (`disableAllHooks`), never in `hello`, absent when it did not answer.
+- 0029 `resolved_models` is asked of Claude Code itself with two control requests and no message, never from inside a project folder: a folder's model settings go along as data and every command is switched off. `hello` never waits for it; absent when it did not answer.
 
 Full records and status: [docs/decisions/README.md](docs/decisions/README.md).
 Before changing what one covers, read it; if your change contradicts an

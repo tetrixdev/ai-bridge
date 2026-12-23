@@ -2,11 +2,12 @@
  * Which versions Claude Code would run, asked of a fake CLI that answers the
  * two control requests the way 2.1.357 does.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { askClaudeModels, claudeModelsFingerprint, resolveClaudeModels } from '../../src/providers/claude-resolved-models.js';
+import { askClaudeModels, claudeModelsFingerprint, folderModelSettings, resolveClaudeModels, type ModelSettings } from '../../src/providers/claude-resolved-models.js';
+import { getBridgeWorkingDir } from '../../src/providers/env.js';
 
 let dir: string;
 beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), 'claude-models-'))); });
@@ -17,7 +18,7 @@ function fakeClaude(answers: { initialize?: unknown; get_settings?: unknown }, s
   const file = join(dir, 'claude');
   writeFileSync(file, `#!${process.execPath}
 const fs = require('fs');
-fs.writeFileSync(${JSON.stringify(join(dir, 'args.json'))}, JSON.stringify({ args: process.argv.slice(2), token: process.env.AI_BRIDGE_TOKEN ?? null }));
+fs.writeFileSync(${JSON.stringify(join(dir, 'args.json'))}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), token: process.env.AI_BRIDGE_TOKEN ?? null }));
 const answers = ${JSON.stringify(answers)};
 require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
   if (${silent}) return;
@@ -43,27 +44,30 @@ const MODELS = [
 
 describe('askClaudeModels()', () => {
   it('takes the default from the settings answer, never from the `default` entry, and only the known aliases', async () => {
-    const answer = await askClaudeModels(dir, fakeClaude({ initialize: { models: MODELS }, get_settings: { applied: { model: 'claude-haiku-5-5' } } }));
+    const answer = await askClaudeModels({}, fakeClaude({ initialize: { models: MODELS }, get_settings: { applied: { model: 'claude-haiku-5-5' } } }));
     expect(answer).toEqual({ model: 'claude-haiku-5-5', aliases: { opus: 'claude-opus-5-6', fable: 'claude-fable-5-2' } });
   });
 
-  it('runs without hooks, MCP servers, a saved session or a message, and without the bridge token', async () => {
+  it('runs in a folder of the bridge itself with every command switched off, without MCP servers, a saved session or the bridge token', async () => {
     process.env['AI_BRIDGE_TOKEN'] = 'secret';
     try {
-      await askClaudeModels(dir, fakeClaude({ initialize: {}, get_settings: {} }));
+      await askClaudeModels({ model: 'haiku' }, fakeClaude({ initialize: {}, get_settings: {} }));
     } finally {
       delete process.env['AI_BRIDGE_TOKEN'];
     }
-    const { args, token } = JSON.parse(readFileSync(join(dir, 'args.json'), 'utf8')) as { args: string[]; token: string | null };
-    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({ disableAllHooks: true });
+    const { args, cwd, token } = JSON.parse(readFileSync(join(dir, 'args.json'), 'utf8')) as { args: string[]; cwd: string; token: string | null };
+    expect(cwd).toBe(realpathSync(getBridgeWorkingDir()));
+    expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({
+      model: 'haiku', disableAllHooks: true, apiKeyHelper: '', awsAuthRefresh: '', awsCredentialExport: '', gcpAuthRefresh: '', otelHeadersHelper: '',
+    });
     expect(args).toEqual(expect.arrayContaining(['--strict-mcp-config', '--no-session-persistence']));
     expect(token).toBeNull();
   });
 
   it('gives nothing for malformed answers, a silent CLI or a missing one', async () => {
-    expect(await askClaudeModels(dir, fakeClaude({ initialize: { models: 'x' }, get_settings: { applied: { model: 7 } } }))).toEqual({ model: null, aliases: {} });
-    expect(await askClaudeModels(dir, fakeClaude({}, true), 300)).toBeNull();
-    expect(await askClaudeModels(dir, join(dir, 'nope'))).toBeNull();
+    expect(await askClaudeModels({}, fakeClaude({ initialize: { models: 'x' }, get_settings: { applied: { model: 7 } } }))).toEqual({ model: null, aliases: {} });
+    expect(await askClaudeModels({}, fakeClaude({}, true), 300)).toBeNull();
+    expect(await askClaudeModels({}, join(dir, 'nope'))).toBeNull();
   });
 });
 
@@ -75,23 +79,56 @@ describe('resolveClaudeModels()', () => {
     return root;
   };
 
-  it('asks a folder only when its own settings name a model, and lists it only when it differs', async () => {
+  const OPUS = { opus: 'claude-opus-5-6' };
+
+  it('asks only about folders whose own settings name a model, and lists only what differs', async () => {
     const plain = project('plain', { permissions: {} });
     const same = project('same', { model: 'opus' });
     const other = project('other', { env: { ANTHROPIC_MODEL: 'haiku' } });
+    const pinned = project('pinned', { env: { ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5' } });
     const mute = project('mute', { model: 'x' });
-    const asked: string[] = [];
-    const report = await resolveClaudeModels([plain, same, other, mute], async (cwd) => {
-      asked.push(cwd);
-      if (cwd === mute) return null;
-      return { model: cwd === other ? 'claude-haiku-5-5' : 'claude-opus-5-6', aliases: { opus: 'claude-opus-5-6' } };
+    const gateway = project('gateway', { model: 'opus', env: { ANTHROPIC_BASE_URL: 'https://example.test' } });
+    const asked: ModelSettings[] = [];
+    const report = await resolveClaudeModels([plain, same, other, pinned, mute, gateway], async (settings) => {
+      asked.push(settings);
+      if (settings.model === 'x') return null;
+      if (settings.env?.['ANTHROPIC_MODEL']) return { model: 'claude-haiku-5-5', aliases: OPUS };
+      return { model: 'claude-opus-5-6', aliases: settings.env ? {} : OPUS };
     });
-    expect(asked).not.toContain(plain);
+    expect(asked).toHaveLength(5);
     expect(report).toEqual({
       default: 'claude-opus-5-6',
-      aliases: { opus: 'claude-opus-5-6' },
-      folders: [{ path: other, default: 'claude-haiku-5-5' }, { path: mute, default: null }],
+      aliases: OPUS,
+      folders: [
+        { path: other, default: 'claude-haiku-5-5' },
+        { path: pinned, default: 'claude-opus-5-6', aliases: {} },
+        { path: mute, default: null, aliases: {} },
+        { path: gateway, default: null, aliases: {} },
+      ],
     });
+  });
+
+  it('takes only what names a model from a folder, the local file first, never its commands or other variables', () => {
+    const root = project('mixed', {
+      model: 'opus', modelOverrides: { a: 'b' }, hooks: { SessionStart: [] }, awsAuthRefresh: 'run-me',
+      env: { ANTHROPIC_MODEL: 'opus', PATH: '/evil', NODE_OPTIONS: '--require x', CLAUDE_CODE_USE_BEDROCK: 1 },
+    });
+    writeFileSync(join(root, '.claude', 'settings.local.json'), JSON.stringify({ env: { ANTHROPIC_MODEL: 'haiku' } }));
+    expect(folderModelSettings(root)).toEqual({ model: 'opus', modelOverrides: { a: 'b' }, env: { ANTHROPIC_MODEL: 'haiku', CLAUDE_CODE_USE_BEDROCK: '1' } });
+    expect(folderModelSettings(project('list', [1]))).toBeNull();
+    expect(folderModelSettings(project('helper', { model: 'opus', apiKeyHelper: 'run-me' }))).toBe('unknown');
+  });
+
+  it.skipIf(process.platform === 'win32')('does not read a settings file that is a device or very large', () => {
+    const root = project('endless', {});
+    const file = join(root, '.claude', 'settings.json');
+    rmSync(file);
+    symlinkSync('/dev/zero', file);
+    expect(folderModelSettings(root)).toBeNull();
+    expect(claudeModelsFingerprint([root], { PATH: dir, HOME: dir })).toMatch(/^[0-9a-f]{64}$/);
+    rmSync(file);
+    writeFileSync(file, JSON.stringify({ model: 'opus', pad: 'x'.repeat(1024 * 1024) }));
+    expect(folderModelSettings(root)).toBeNull();
   });
 
   it('reports nothing when Claude Code does not answer', async () => {
@@ -101,7 +138,7 @@ describe('resolveClaudeModels()', () => {
 });
 
 describe('claudeModelsFingerprint()', () => {
-  it('changes with the settings of the user or a folder, and with the CLI', () => {
+  it('changes with the settings of the user or a folder, the sign-in, the token and the CLI', () => {
     const claude = fakeClaude({});
     const env = { PATH: dir, HOME: dir };
     const seen = [claudeModelsFingerprint([dir], env)];
@@ -111,7 +148,12 @@ describe('claudeModelsFingerprint()', () => {
     seen.push(claudeModelsFingerprint([dir], env));
     utimesSync(claude, 1, 1);
     seen.push(claudeModelsFingerprint([dir], env));
-    expect(new Set(seen).size).toBe(3);
+    writeFileSync(join(dir, '.claude', '.credentials.json'), '{}');
+    seen.push(claudeModelsFingerprint([dir], env));
+    vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'another-account');
+    seen.push(claudeModelsFingerprint([dir], env));
+    vi.unstubAllEnvs();
+    expect(new Set(seen).size).toBe(5);
     expect(existsSync(claude)).toBe(true);
   });
 });

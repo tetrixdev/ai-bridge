@@ -20,24 +20,37 @@ requests, reads the answers and kills the process
 (`src/providers/claude-resolved-models.ts`). No message is sent, so no allowance is
 used. `get_settings` gives `applied.model`, the default; `initialize` gives the
 alias list. The result goes to the server as `resolved_models` in
-`providers_update`, never in `hello`.
+`providers_update`. `hello` never waits for it, but repeats the last known answer on
+a reconnect, because no update follows when nothing changed.
 
-- The process runs with `--settings '{"disableAllHooks":true}'`,
-  `--strict-mcp-config` and `--no-session-persistence`: the question must not run a
-  person's hooks, start their servers or leave a session behind.
+- The process never runs in a project folder. It asks by itself, without anyone
+  chatting, so nothing a project contains may run. The folder's settings that decide
+  the model (`model`, `modelOverrides` and the model variables of `env`) are read by
+  the bridge and passed with `--settings`, as data, from the bridge's own empty
+  folder.
+- `--settings` also switches off hooks (`disableAllHooks`) and empties the sign-in and
+  header commands (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
+  `gcpAuthRefresh`, `otelHeadersHelper`): `disableAllHooks` does not cover those. With
+  `--strict-mcp-config` and `--no-session-persistence` it starts no servers and leaves
+  no session behind. The whole process group is ended after the answer.
 - The `default` entry of `initialize` is not used. It names the account's default
   and ignores a model set in the settings.
-- An allowed folder is asked separately only when its own `.claude/settings.json` or
-  `settings.local.json` names a `model` or an `ANTHROPIC_*` / `CLAUDE_CODE_USE_*`
-  variable. Most folders do not, and each question costs a process.
-- Asked again when a fingerprint of the binary and those settings files changes
-  (checked every minute, no process), hourly, and ten minutes after no answer.
+- An allowed folder is asked separately only when it has such settings. Most do not,
+  and each question costs a process. A folder that signs in as another account or
+  through a gateway (an API key, token, base URL or `apiKeyHelper` of its own) is
+  reported as unknown, not asked.
+- A settings file is read only when it is a regular file of at most 1 MB: it is read
+  every minute, and a project can hold a link to a device.
+- Asked again when a fingerprint of the binary, the active token, Claude's own sign-in
+  file and those settings files changes (checked every minute, no process), hourly,
+  and ten minutes after no answer.
 - No answer means the field is left out. An old version is never kept.
 
 ## Consequences
 - Measured on Claude Code 2.1.357: about 0.7 seconds, no session file, no hook run,
-  and the right answer with a model in user and in project settings (manual run,
-  2026-12-23). `tests/providers/claude-resolved-models.test.ts` covers the parsing
+  and the right answer with a model in user and in project settings, a pinned alias
+  and `modelOverrides`; an `apiKeyHelper` in the user's settings did not run and the
+  default was the same as with it (manual runs, 2026-12-23). `tests/providers/claude-resolved-models.test.ts` covers the parsing
   and flags with a fake CLI, `tests/bridge/resolved-models.test.ts` the frames.
 - `initialize` and `get_settings` are what Anthropic's own SDK uses, but not a
   documented CLI contract. When they change, the field disappears and nothing else
@@ -45,7 +58,14 @@ alias list. The result goes to the server as `resolved_models` in
 - A model set in a file outside the user's and the folder's Claude settings (managed
   settings) is answered correctly, but a change in it is noticed only hourly.
 
+- An alias that is pinned or overridden is missing from the CLI's own list, so it is
+  reported as unknown rather than by its general version.
+- On macOS a new sign-in is in the keychain, not in a file, and is noticed hourly.
+
 ## Options considered
+- **Running it in the project folder with only the commands switched off**: gives the
+  same answer, but every new kind of command in a project's settings would be a hole.
+  Rejected.
 - **Working it out from the settings files**: only the CLI knows what an alias means
   and what the account's default is. Rejected.
 - **A tiny real turn per alias**: uses the person's allowance and takes seconds.

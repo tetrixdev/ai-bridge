@@ -1486,20 +1486,21 @@ export class Bridge extends EventEmitter<BridgeEvents> {
 
   /**
    * Notice a Claude Code update or a changed default without a restart, so the
-   * model versions the server shows stay true. Once per process.
+   * model versions the server shows stay true. The first question is the
+   * handshake's, so nothing is looked at before that. Once per process.
    */
   private startModelChecks(): void {
     if (this.modelsTimer !== null || !this.adapters.has('claude')) return;
     this.modelsTimer = setInterval(() => {
-      if (this.isConnected() && this.modelsAreStale()) void this.refreshProviders();
+      if (!this.refreshing && this.isConnected() && this.modelsAreStale()) void this.refreshProviders();
     }, this.modelsCheckMs);
     this.modelsTimer.unref();
   }
 
   private modelsAreStale(): boolean {
-    return this.modelsSeen === null
-      || Date.now() >= this.modelsSeen.until
-      || this.modelsSeen.fingerprint !== this.modelsFingerprint(this.allowedRootPaths);
+    return this.modelsSeen !== null
+      && (Date.now() >= this.modelsSeen.until
+        || this.modelsSeen.fingerprint !== this.modelsFingerprint(this.allowedRootPaths));
   }
 
   /**
@@ -2417,18 +2418,18 @@ export class Bridge extends EventEmitter<BridgeEvents> {
    * when it did not say: a version that may be out of date is never kept.
    */
   private async populateResolvedModels(capabilities: ProviderCapability[]): Promise<void> {
+    if (!this.adapters.has('claude')) return;
     const claude = capabilities.find((p) => p.name === 'claude' && p.available);
-    if (!claude || !this.adapters.has('claude')) return;
 
     // Taken before asking, so a change made meanwhile is noticed at the next check.
     const fingerprint = this.modelsFingerprint(this.allowedRootPaths);
     let resolved: ResolvedModels | null = null;
     try {
-      resolved = await this.resolveModels(this.allowedRootPaths);
+      if (claude) resolved = await this.resolveModels(this.allowedRootPaths);
     } catch (err) {
       log.debug('Asking Claude Code for its model versions failed', { error: err instanceof Error ? err.message : String(err) });
     }
-    if (resolved) claude.resolved_models = resolved;
+    if (claude && resolved) claude.resolved_models = resolved;
     this.modelsSeen = { fingerprint, until: Date.now() + (resolved ? MODELS_FRESH_MS : MODELS_RETRY_MS) };
   }
 

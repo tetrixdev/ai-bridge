@@ -51,8 +51,8 @@ export interface ResolvedModels {
   default: string | null;
   /** Alias (`opus`) to the version it means today (`claude-opus-5-6`) */
   aliases: Record<string, string>;
-  /** Allowed folders whose own settings give another default (null: unknown) */
-  folders: Array<{ path: string; default: string | null }>;
+  /** Allowed folders whose own settings give other versions (null, or an alias left out: unknown there) */
+  folders: Array<{ path: string; default: string | null; aliases?: Record<string, string> }>;
 }
 
 /** A tool definition following JSON Schema for parameters. */
