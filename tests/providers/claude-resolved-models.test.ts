@@ -14,7 +14,7 @@ beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), 'claude-models-
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 /** A `claude` that records its arguments and answers each request with the given body. */
-function fakeClaude(answers: { initialize?: unknown; get_settings?: unknown }, silent = false): string {
+function fakeClaude(answers: { initialize?: unknown; get_settings?: unknown }, silent = false, onStop = ''): string {
   const file = join(dir, 'claude');
   writeFileSync(file, `#!${process.execPath}
 const fs = require('fs');
@@ -28,6 +28,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
   console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id, response: answers[request.subtype] } }));
 });
 setInterval(() => {}, 1000);
+${onStop}
 `);
   chmodSync(file, 0o755);
   return file;
@@ -63,6 +64,18 @@ describe('askClaudeModels()', () => {
     expect(args).toEqual(expect.arrayContaining(['--strict-mcp-config', '--no-session-persistence']));
     expect(token).toBeNull();
   });
+
+  it.skipIf(process.platform === 'win32')('lets Claude Code tidy up, and ends one that does not stop', async () => {
+    const note = join(dir, 'note');
+    const pid = join(dir, 'pid');
+    const start = `fs.writeFileSync(${JSON.stringify(note)}, ''); fs.writeFileSync(${JSON.stringify(pid)}, String(process.pid));`;
+    await askClaudeModels({}, fakeClaude({}, false, `${start} process.on('SIGTERM', () => { fs.rmSync(${JSON.stringify(note)}); process.exit(0); });`));
+    await vi.waitFor(() => expect(existsSync(note)).toBe(false), { timeout: 1500 });
+
+    await askClaudeModels({}, fakeClaude({}, false, `${start} process.on('SIGTERM', () => {});`));
+    const stubborn = Number(readFileSync(pid, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(stubborn, 0)).toThrow(), { timeout: 5000 });
+  }, 10_000);
 
   it('gives nothing for malformed answers, a silent CLI or a missing one', async () => {
     expect(await askClaudeModels({}, fakeClaude({ initialize: { models: 'x' }, get_settings: { applied: { model: 7 } } }))).toEqual({ model: null, aliases: {} });

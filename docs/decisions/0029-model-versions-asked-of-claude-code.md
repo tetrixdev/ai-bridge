@@ -32,7 +32,8 @@ a reconnect, because no update follows when nothing changed.
   header commands (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
   `gcpAuthRefresh`, `otelHeadersHelper`): `disableAllHooks` does not cover those. With
   `--strict-mcp-config` and `--no-session-persistence` it starts no servers and leaves
-  no session behind. The whole process group is ended after the answer.
+  no session behind. After the answer it is asked to stop, so it can tidy up its own
+  notes, and its whole process group is ended by force when it has not after 2 s.
 - The `default` entry of `initialize` is not used. It names the account's default
   and ignores a model set in the settings.
 - An allowed folder is asked separately only when it has such settings. Most do not,

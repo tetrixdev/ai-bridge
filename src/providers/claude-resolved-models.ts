@@ -34,6 +34,8 @@ const log = createLogger('ClaudeModels');
 export const REPORTED_ALIASES = ['opus', 'fable', 'sonnet', 'haiku'] as const;
 
 const REQUEST_TIMEOUT_MS = 10_000;
+/** How long Claude Code gets to tidy up after itself before it is ended by force. */
+const STOP_GRACE_MS = 2_000;
 
 /** A settings file is a few KB; anything larger is not read. */
 const MAX_SETTINGS_BYTES = 1024 * 1024;
@@ -80,17 +82,29 @@ function probeEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-/** End Claude Code and everything it started: it leads a process group of its own (as in stop.ts). */
-function killGroup(child: ChildProcess): void {
+/** Signal Claude Code and everything it started: it leads a process group of its own (as in stop.ts). */
+function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   try {
     if (process.platform !== 'win32' && child.pid !== undefined) {
-      process.kill(-child.pid, 'SIGKILL');
+      process.kill(-child.pid, signal);
       return;
     }
   } catch {
     // Not a group leader, or already gone.
   }
-  child.kill('SIGKILL');
+  child.kill(signal);
+}
+
+/** Ask it to stop first: ended by force it leaves its session note behind in ~/.claude/sessions. */
+function stop(child: ChildProcess): void {
+  const force = (): void => signalGroup(child, 'SIGKILL');
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  const timer = setTimeout(force, STOP_GRACE_MS);
+  child.once('exit', () => {
+    clearTimeout(timer);
+    force();
+  });
+  signalGroup(child, 'SIGTERM');
 }
 
 /**
@@ -113,7 +127,7 @@ export function askClaudeModels(settings: ModelSettings = {}, command = 'claude'
       settled = true;
       clearTimeout(timer);
       child.stdin.end();
-      killGroup(child);
+      stop(child);
       resolve(result);
     };
     const timer = setTimeout(() => {
