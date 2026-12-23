@@ -25,6 +25,7 @@ import { homedir } from 'node:os';
 import WebSocket from 'ws';
 import type {
   ProviderCapability,
+  ResolvedModels,
   BridgeToServerMessage,
   StreamMessage,
   ServerToBridgeMessage,
@@ -109,6 +110,7 @@ import { APP_CODE_REVISION } from './apps/guard.js';
 /** Revision of per-turn isolation (`ai_request.cli_isolation`), advertised as `hello.turn_isolation`. */
 export const TURN_ISOLATION_REVISION = 1;
 import { CLAUDE_EFFORT_LEVELS } from './providers/claude-effort.js';
+import { claudeModelsFingerprint, resolveClaudeModels } from './providers/claude-resolved-models.js';
 import { CLAUDE_THINKING_DISPLAYS } from './providers/claude-thinking-display.js';
 import { Readable } from 'node:stream';
 import { receiveUpload, type UploadOffer, type UploadSent } from './attachments/receive.js';
@@ -154,6 +156,12 @@ export interface BridgeOptions {
   providers: ProviderCapability[];
   /** Provider adapter instances, keyed by provider name */
   adapters: Map<string, ProviderAdapter>;
+  /** Test seam for how Claude's model versions are asked and watched (claude-resolved-models.ts). */
+  claudeModels?: {
+    resolve?: (roots: string[]) => Promise<ResolvedModels | null>;
+    fingerprint?: (roots: string[]) => string;
+    checkMs?: number;
+  };
   /** Whether to run in test mode (mock responses) */
   testMode?: boolean;
   /** Mock response handler for test mode */
@@ -491,6 +499,13 @@ interface AdoptedPosture {
  */
 const MAX_FRAME_BYTES = 900 * 1024;
 
+/** How often to look whether Claude Code or its settings changed. Reads a few small files. */
+const MODELS_CHECK_MS = 60_000;
+/** Ask again this long after an answer: an account's default can change with nothing changing here. */
+const MODELS_FRESH_MS = 60 * 60_000;
+/** Ask again this long after no answer, so a CLI that cannot answer is not started every minute. */
+const MODELS_RETRY_MS = 10 * 60_000;
+
 export class Bridge extends EventEmitter<BridgeEvents> {
   private ws: WebSocket | null = null;
   private readonly serverUrl: string;
@@ -504,6 +519,15 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   // bridge restart. See refreshProviders().
   private providers: ProviderCapability[];
   private readonly adapters: Map<string, ProviderAdapter>;
+  private readonly resolveModels: (roots: string[]) => Promise<ResolvedModels | null>;
+  private readonly modelsFingerprint: (roots: string[]) => string;
+  private readonly modelsCheckMs: number;
+  private modelsTimer: ReturnType<typeof setInterval> | null = null;
+  /** The fingerprint the reported versions belong to, and when to ask again without a change. */
+  private modelsSeen: { fingerprint: string; until: number } | null = null;
+  /** The refresh under way; a second trigger meanwhile runs one more after it. */
+  private refreshing: Promise<void> | null = null;
+  private refreshAgain = false;
   private readonly toolResolver = new ToolResolver();
   private readonly localExecution: LocalExecutionConfig;
   private readonly engram?: EngramConfig;
@@ -735,6 +759,9 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     this.onTokenRefreshed = options.onTokenRefreshed;
     this.providers = options.providers;
     this.adapters = options.adapters;
+    this.resolveModels = options.claudeModels?.resolve ?? resolveClaudeModels;
+    this.modelsFingerprint = options.claudeModels?.fingerprint ?? claudeModelsFingerprint;
+    this.modelsCheckMs = options.claudeModels?.checkMs ?? MODELS_CHECK_MS;
     // Absent means off. A server cannot turn this on by sending a field.
     this.localExecution = options.localExecution ?? LOCAL_EXECUTION_OFF;
     this.engram = options.engram;
@@ -1395,6 +1422,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
 
     this.startAttachmentSweeps();
     this.startSecretSweeps();
+    this.startModelChecks();
     // Once per process, like the sweeps: reconnects to the server come through
     // here too, and the upstream connections outlive them. Started in the
     // background; their tools join the bridge's own as each one comes up.
@@ -1457,6 +1485,24 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   }
 
   /**
+   * Notice a Claude Code update or a changed default without a restart, so the
+   * model versions the server shows stay true. Once per process.
+   */
+  private startModelChecks(): void {
+    if (this.modelsTimer !== null || !this.adapters.has('claude')) return;
+    this.modelsTimer = setInterval(() => {
+      if (this.isConnected() && this.modelsAreStale()) void this.refreshProviders();
+    }, this.modelsCheckMs);
+    this.modelsTimer.unref();
+  }
+
+  private modelsAreStale(): boolean {
+    return this.modelsSeen === null
+      || Date.now() >= this.modelsSeen.until
+      || this.modelsSeen.fingerprint !== this.modelsFingerprint(this.allowedRootPaths);
+  }
+
+  /**
    * Gracefully disconnect from the server.
    */
   async disconnect(): Promise<void> {
@@ -1468,6 +1514,10 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     if (this.secretSweepTimer !== null) {
       clearInterval(this.secretSweepTimer);
       this.secretSweepTimer = null;
+    }
+    if (this.modelsTimer !== null) {
+      clearInterval(this.modelsTimer);
+      this.modelsTimer = null;
     }
     this.stopHeartbeat();
     this.clearReconnectTimer();
@@ -2259,18 +2309,36 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   }
 
   /**
-   * Re-probe the local provider CLIs and, if the available set changed since
-   * what was last advertised, push a `providers_update` to the server.
+   * Re-probe the local provider CLIs and, if what they are changed since what
+   * was last advertised (which are available, their version, the model versions
+   * Claude would run), push a `providers_update` to the server.
    *
    * Called after each handshake (catches a CLI installed or removed while the
-   * bridge was offline or before a reconnect) and after a provider spawn
-   * failure (catches a CLI removed mid-session — the next request's ENOENT
-   * triggers a re-probe so the UI's provider list self-heals).
+   * bridge was offline or before a reconnect), after a provider spawn failure
+   * (catches a CLI removed mid-session — the next request's ENOENT triggers a
+   * re-probe so the UI's provider list self-heals), and when Claude Code or
+   * its settings changed (startModelChecks()). One at a time.
    *
    * Best-effort: a detection failure is logged and swallowed — it must never
    * disrupt an active connection.
    */
-  private async refreshProviders(): Promise<void> {
+  private refreshProviders(): Promise<void> {
+    if (this.refreshing) {
+      this.refreshAgain = true;
+      return this.refreshing;
+    }
+    this.refreshing = (async () => {
+      do {
+        this.refreshAgain = false;
+        await this.refreshProvidersOnce();
+      } while (this.refreshAgain && !this.isShuttingDown);
+    })().finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
+
+  private async refreshProvidersOnce(): Promise<void> {
     let detected: ProviderCapability[];
     try {
       detected = await detectProviders();
@@ -2286,13 +2354,15 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     // advertises model-less providers to the server and empties the chat
     // UI's model dropdowns. Mirror the startup model-population in cli.ts.
     await this.populateModels(detected);
+    await this.populateResolvedModels(detected);
+    if (this.isShuttingDown) return;
 
     const signature = (list: ProviderCapability[]): string =>
       list
         .filter((p) => p.available)
-        .map((p) => p.name)
+        .map((p) => `${p.name} ${p.version ?? '?'}${p.resolved_models ? ` ${JSON.stringify(p.resolved_models)}` : ''}`)
         .sort()
-        .join(',');
+        .join(', ');
 
     const before = signature(this.providers);
     const after = signature(detected);
@@ -2302,7 +2372,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       return;
     }
 
-    log.info('Available providers changed', { before: before || '(none)', after: after || '(none)' });
+    log.info('Providers changed', { before: before || '(none)', after: after || '(none)' });
 
     if (this.isConnected()) {
       this.send({
@@ -2340,6 +2410,26 @@ export class Bridge extends EventEmitter<BridgeEvents> {
           }
         }),
     );
+  }
+
+  /**
+   * Add the model versions Claude Code would run (`resolved_models`), or none
+   * when it did not say: a version that may be out of date is never kept.
+   */
+  private async populateResolvedModels(capabilities: ProviderCapability[]): Promise<void> {
+    const claude = capabilities.find((p) => p.name === 'claude' && p.available);
+    if (!claude || !this.adapters.has('claude')) return;
+
+    // Taken before asking, so a change made meanwhile is noticed at the next check.
+    const fingerprint = this.modelsFingerprint(this.allowedRootPaths);
+    let resolved: ResolvedModels | null = null;
+    try {
+      resolved = await this.resolveModels(this.allowedRootPaths);
+    } catch (err) {
+      log.debug('Asking Claude Code for its model versions failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+    if (resolved) claude.resolved_models = resolved;
+    this.modelsSeen = { fingerprint, until: Date.now() + (resolved ? MODELS_FRESH_MS : MODELS_RETRY_MS) };
   }
 
   /**

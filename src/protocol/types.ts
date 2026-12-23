@@ -41,6 +41,18 @@ export interface ProviderCapability {
   supports_session_resume: boolean;
   /** Available models for this provider (populated after detection) */
   models?: ModelInfo[];
+  /** Which versions this provider would really run (Claude only); absent when it did not say */
+  resolved_models?: ResolvedModels;
+}
+
+/** The model versions behind a provider's default and its aliases, as the CLI itself answered. */
+export interface ResolvedModels {
+  /** The model a turn that names none runs on, or null when unknown */
+  default: string | null;
+  /** Alias (`opus`) to the version it means today (`claude-opus-5-6`) */
+  aliases: Record<string, string>;
+  /** Allowed folders whose own settings give another default (null: unknown) */
+  folders: Array<{ path: string; default: string | null }>;
 }
 
 /** A tool definition following JSON Schema for parameters. */
