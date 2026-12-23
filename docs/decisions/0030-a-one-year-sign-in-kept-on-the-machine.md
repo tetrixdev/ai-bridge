@@ -33,6 +33,14 @@ frames):
   ends (saved + 365 days, our own count: Claude does not report the end).
 - It replaces an earlier key only after the new one was caught from a command
   that ended cleanly, so a failed renewal leaves the old key working.
+- The sign-in made last is the one in use. A key wins over Claude's own sign-in
+  (checked on Claude Code 2.1.357: with both, `claude auth status` reports the
+  key), so a normal sign-in empties the active slot of the token file, after
+  Claude reports that it is signed in without the key and not before: a sign-in
+  that fails never leaves the machine without one. Other slots stay. A key in the
+  bridge's own environment cannot be removed by the bridge: a sign-in is then
+  refused `environment_key` before it starts, and a sign-out removes the rest and
+  answers the same.
 - It reports per provider how Claude is signed in: `auth_method` (`login` or
   `token`) and, for a key, `auth_expires_at`. A machine whose only sign-in is
   the key counts as signed in.

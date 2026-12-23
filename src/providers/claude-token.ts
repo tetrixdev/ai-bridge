@@ -150,8 +150,8 @@ let lastReported: string | null = null;
 let reporter: ((outcome: ClaudeTokenOutcome) => void) | null = null;
 
 /**
- * Name the token file every Claude run reads. Called once at start, when the
- * bridge's own environment has no CLAUDE_CODE_OAUTH_TOKEN. `report` hears an
+ * Name the token file every Claude run reads. Called once at start; a token in
+ * the bridge's own environment still wins over it. `report` hears an
  * outcome whenever it differs from the last one (a switch, a file gone bad),
  * so the log says which account runs use without a line per turn.
  */
@@ -159,7 +159,7 @@ export function useClaudeTokenFile(path: string | null, report?: (outcome: Claud
   configuredFile = path;
   lastReported = null;
   reporter = report ?? null;
-  return path ? applyClaudeToken({}) : null;
+  return path ? applyClaudeToken({ [CLAUDE_TOKEN_KEY]: process.env[CLAUDE_TOKEN_KEY] }) : null;
 }
 
 /**

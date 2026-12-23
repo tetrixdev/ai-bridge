@@ -58,7 +58,9 @@ function runner(opts: { signedIn?: boolean | null; timeoutMs?: number } = {}): C
       children.push(child);
       return child as unknown as ChildProcess;
     },
-    signedIn: async () => opts.signedIn ?? true,
+    status: async () => ({ signed_in: opts.signedIn ?? true, auth_method: 'login' }),
+    environmentKey: () => false,
+    retireKey: () => undefined,
     timeoutMs: opts.timeoutMs,
     onFinished: () => { finished++; },
   });

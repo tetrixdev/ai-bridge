@@ -43,7 +43,7 @@ export interface ProviderCapability {
   models?: ModelInfo[];
   /** Whether the CLI is signed in: true, false, or null when the bridge cannot tell. Claude only. */
   signed_in?: boolean | null;
-  /** How it is signed in: its own sign-in, a long-lived key, or null (cli_auth revision 2). */
+  /** How it is signed in: its own sign-in, a long-lived key, or null: not, or some other way (cli_auth revision 2). */
   auth_method?: 'login' | 'token' | null;
   /** ISO 8601 UTC end of a key the bridge saved itself (saved + 365 days), else null. */
   auth_expires_at?: string | null;
@@ -690,7 +690,7 @@ export interface CliAuthResultMessage {
   provider: string;
   attempt: string;
   ok: boolean;
-  reason?: 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'failed';
+  reason?: 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'environment_key' | 'failed';
 }
 
 export type BridgeToServerMessage =

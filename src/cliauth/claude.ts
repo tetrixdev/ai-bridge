@@ -10,6 +10,10 @@
  * Revision 2 (decision 0030): `method: "token"` runs `claude setup-token` in a pseudo-terminal
  * (`token.ts`) and writes the key it prints into the bridge's token file, and `cli_auth_sign_out`
  * signs Claude out. The key never leaves this file's attempt, and is gone when the attempt ends.
+ *
+ * A stored key wins over Claude's own sign-in, so a normal sign-in empties it, and only once Claude
+ * says it is signed in without it: a sign-in that fails leaves the machine as it was. A key in the
+ * bridge's own environment cannot be removed from here and is answered `environment_key`.
  */
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
@@ -42,7 +46,7 @@ export const CLI_AUTH_KEY_SETTLE_MS = 3000;
 /** The providers whose sign-in this bridge can run. */
 export const CLI_AUTH_PROVIDERS = ['claude'] as const;
 
-export type CliAuthReason = 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'failed';
+export type CliAuthReason = 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'environment_key' | 'failed';
 
 /** `login`: Claude's own sign-in. `token`: the sign-in for a year, a key in the bridge's file. */
 export type CliAuthMethod = 'login' | 'token';
@@ -59,7 +63,7 @@ const MAX_CODE = 4096;
 const MAX_ATTEMPT = 128;
 
 type Spawn = (command: string, args: string[], method: CliAuthMethod) => ChildProcess;
-type SignedIn = () => Promise<boolean | null>;
+type Status = (storedKey: boolean) => Promise<Pick<ClaudeAuthState, 'signed_in' | 'auth_method'>>;
 
 interface Attempt {
   provider: string;
@@ -81,7 +85,10 @@ interface Attempt {
 
 export interface CliAuthOptions {
   spawn?: Spawn;
-  signedIn?: SignedIn;
+  /** How Claude is signed in, with the stored key as runs get it, or without: its own sign-in. */
+  status?: Status;
+  /** Whether the bridge's own environment carries a key, which wins over anything signed in here. */
+  environmentKey?: () => boolean;
   timeoutMs?: number;
   enterDelayMs?: number;
   answerTimeoutMs?: number;
@@ -92,6 +99,8 @@ export interface CliAuthOptions {
   pty?: () => PtyCommand;
   /** Where a caught key goes; default the bridge's token file (decision 0030). */
   saveKey?: (key: string) => void;
+  /** Empties the stored key, once a normal sign-in is confirmed without it. */
+  retireKey?: () => void;
   /** Signs Claude out: the key and Claude's own sign-in. */
   signOut?: () => Promise<void>;
 }
@@ -115,30 +124,37 @@ export function signedInFromStatus(stdout: string): boolean | null {
   }
 }
 
-/** `authMethod` from `claude auth status --json`: `oauth_token` is a long-lived key. */
+/** `authMethod` from `claude auth status --json`; null for a way that is neither, such as an API key. */
 export function authMethodFromStatus(stdout: string): CliAuthMethod | null {
   try {
     const parsed = JSON.parse(stdout) as { loggedIn?: unknown; authMethod?: unknown };
     if (parsed.loggedIn !== true) return null;
 
-    return parsed.authMethod === 'oauth_token' ? 'token' : 'login';
+    return parsed.authMethod === 'oauth_token' ? 'token' : parsed.authMethod === 'claude.ai' ? 'login' : null;
   } catch {
     return null;
   }
 }
 
-/** The environment Claude runs get, with the active key of the token file applied. */
-function claudeEnv(): NodeJS.ProcessEnv {
+/** What Claude Code takes from its environment before its own sign-in. */
+const ENVIRONMENT_KEYS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'] as const;
+
+function hasEnvironmentKey(): boolean {
+  return ENVIRONMENT_KEYS.some((name) => !!process.env[name]);
+}
+
+/** The bridge's environment, with the active key of the token file as runs get it, or without. */
+function claudeEnv(storedKey: boolean): NodeJS.ProcessEnv {
   const env = stripCredentials({ ...process.env });
-  applyClaudeToken(env);
+  if (storedKey) applyClaudeToken(env);
 
   return env;
 }
 
-/** How Claude on this machine is signed in, the key of the token file included. */
-export function claudeAuthState(timeoutMs = 10_000): Promise<ClaudeAuthState> {
+/** How Claude on this machine is signed in; without `storedKey`, its own sign-in only. */
+export function claudeAuthState(storedKey = true, timeoutMs = 10_000): Promise<ClaudeAuthState> {
   return new Promise((resolve) => {
-    execFile('claude', ['auth', 'status', '--json'], { timeout: timeoutMs, env: claudeEnv() }, (_err, stdout) => {
+    execFile('claude', ['auth', 'status', '--json'], { timeout: timeoutMs, env: claudeEnv(storedKey) }, (_err, stdout) => {
       const text = String(stdout ?? '');
       const method = authMethodFromStatus(text);
       const file = configuredClaudeTokenFile();
@@ -146,11 +162,6 @@ export function claudeAuthState(timeoutMs = 10_000): Promise<ClaudeAuthState> {
       resolve({ signed_in: signedInFromStatus(text), auth_method: method, auth_expires_at: record?.expires_at ?? null });
     });
   });
-}
-
-/** Whether Claude on this machine is signed in: true, false, or null when it cannot tell. */
-export async function claudeSignedIn(timeoutMs = 10_000): Promise<boolean | null> {
-  return (await claudeAuthState(timeoutMs)).signed_in;
 }
 
 const defaultSpawn: Spawn = (command, args, method) => spawn(command, args, {
@@ -168,10 +179,13 @@ function defaultSaveKey(key: string): void {
   if (configured === null) adoptClaudeTokenFile(path);
 }
 
+function defaultRetireKey(): void {
+  clearClaudeToken(configuredClaudeTokenFile() ?? defaultClaudeTokenFile());
+}
+
 /** Empty the key of the token file and end Claude's own sign-in. */
 async function defaultSignOut(): Promise<void> {
-  const path = configuredClaudeTokenFile() ?? defaultClaudeTokenFile();
-  clearClaudeToken(path);
+  defaultRetireKey();
   await new Promise<void>((resolve) => {
     execFile('claude', ['auth', 'logout'], { timeout: 30_000, env: stripCredentials({ ...process.env }) }, () => resolve());
   });
@@ -180,14 +194,16 @@ async function defaultSignOut(): Promise<void> {
 export class CliAuthRunner {
   private current: Attempt | null = null;
   private readonly spawnFn: Spawn;
-  private readonly signedIn: SignedIn;
+  private readonly status: Status;
+  private readonly environmentKey: () => boolean;
   private readonly timeoutMs: number;
 
   private signingOut = false;
 
   constructor(private readonly send: (message: BridgeToServerMessage) => void, private readonly options: CliAuthOptions = {}) {
     this.spawnFn = options.spawn ?? defaultSpawn;
-    this.signedIn = options.signedIn ?? (() => claudeSignedIn());
+    this.status = options.status ?? ((storedKey) => claudeAuthState(storedKey));
+    this.environmentKey = options.environmentKey ?? hasEnvironmentKey;
     this.timeoutMs = options.timeoutMs ?? CLI_AUTH_TIMEOUT_MS;
   }
 
@@ -218,6 +234,12 @@ export class CliAuthRunner {
     }
     if (this.running()) {
       this.result(provider, attempt, false, 'already_running');
+      return;
+    }
+
+    if (this.environmentKey()) {
+      log.warn('Sign-in refused: a key in the bridge\'s own environment wins over any sign-in', { provider, attempt });
+      this.result(provider, attempt, false, 'environment_key');
       return;
     }
 
@@ -321,7 +343,8 @@ export class CliAuthRunner {
 
   /**
    * Sign Claude out on this machine: the key and Claude's own sign-in. One `cli_auth_result`,
-   * `ok` when Claude reports no sign-in afterwards.
+   * `ok` when Claude reports no sign-in afterwards. A key in the bridge's environment stays, and
+   * is said (`environment_key`); the rest is removed all the same.
    */
   async signOut(provider: string, attempt: string): Promise<void> {
     if (!(CLI_AUTH_PROVIDERS as readonly string[]).includes(provider)) {
@@ -336,8 +359,8 @@ export class CliAuthRunner {
     log.info('Sign-out started', { provider, attempt });
     try {
       await (this.options.signOut ?? defaultSignOut)();
-      const signedIn = await this.signedIn();
-      this.result(provider, attempt, signedIn !== true, signedIn === true ? 'failed' : undefined, 'Sign-out result');
+      const ok = !this.environmentKey() && (await this.status(true)).signed_in === false;
+      this.result(provider, attempt, ok, ok ? undefined : this.environmentKey() ? 'environment_key' : 'failed', 'Sign-out result');
     } catch (err) {
       log.warn('Sign-out failed', { provider, attempt, error: err instanceof Error ? err.name : 'Error' });
       this.result(provider, attempt, false, 'failed', 'Sign-out result');
@@ -407,11 +430,25 @@ export class CliAuthRunner {
       return;
     }
     if (code === 0) {
-      const signedIn = await this.signedIn();
-      this.finish(current, signedIn !== false, signedIn === false ? 'failed' : undefined);
+      const ok = await this.acceptLogin(current);
+      this.finish(current, ok, ok ? undefined : 'failed');
       return;
     }
     this.finish(current, false, current.codeSent ? 'wrong_code' : 'failed');
+  }
+
+  /** Make the normal sign-in the one runs use: only when it stands on its own, the stored key goes. */
+  private async acceptLogin(current: Attempt): Promise<boolean> {
+    if ((await this.status(false)).signed_in !== true) return false;
+    try {
+      (this.options.retireKey ?? defaultRetireKey)();
+    } catch (err) {
+      log.warn('Signed in, but the stored key could not be removed and is still used', { attempt: current.attempt, error: err instanceof Error ? err.name : 'Error' });
+      return false;
+    }
+    const now = await this.status(true);
+
+    return now.signed_in === true && now.auth_method !== 'token';
   }
 
   private async exitedToken(current: Attempt, code: number | null): Promise<void> {
@@ -437,8 +474,9 @@ export class CliAuthRunner {
       this.finish(current, false, 'failed');
       return;
     }
-    const signedIn = await this.signedIn();
-    this.finish(current, signedIn !== false, signedIn === false ? 'failed' : undefined);
+    const now = await this.status(true);
+    const ok = now.signed_in === true && now.auth_method === 'token';
+    this.finish(current, ok, ok ? undefined : 'failed');
   }
 
   private finish(current: Attempt, ok: boolean, reason?: CliAuthReason): void {

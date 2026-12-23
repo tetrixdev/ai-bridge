@@ -166,6 +166,14 @@ the application; the bridge runs the command in a pseudo-terminal of its own
 it of when it ends. The key never leaves the machine. Signing out from the
 application empties that slot and runs `claude auth logout`.
 
+The sign-in made last is the one in use: a normal sign-in from the application
+empties the active slot, once Claude confirms it is signed in without the key
+(other named tokens stay, and `claude-token use` still switches to them). A key
+in the bridge's own environment (`CLAUDE_CODE_OAUTH_TOKEN`,
+`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`) wins over both and cannot be
+removed from the application: it is told so (`environment_key`) and nothing is
+started. Remove it where you set it and restart the bridge.
+
 **Two Claude accounts on the CLI's own sign-in.** Where Claude is signed in
 interactively (`~/.claude/.credentials.json`) rather than by token, keep one
 profile per account and swap the sign-in:

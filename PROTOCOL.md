@@ -345,7 +345,7 @@ Whether the CLI is signed in: `true`, `false`, or `null` when the bridge cannot 
 { "name": "claude", "...": "...", "signed_in": true, "auth_method": "token", "auth_expires_at": "2027-12-23T10:00:00Z" }
 ```
 
-How the CLI is signed in (Claude only, cli_auth revision 2): `login` (its own sign-in), `token` (a long-lived key from the bridge's token file or the environment) or `null` (not signed in, or the bridge cannot tell). `auth_expires_at` (ISO 8601 UTC) is set for a key the bridge saved itself: saved plus 365 days, the bridge's own count, since Claude does not report it. `null` for a key it did not save. A change to either is sent as `providers_update`.
+How the CLI is signed in (Claude only, cli_auth revision 2): `login` (its own sign-in), `token` (a long-lived key from the bridge's token file or the environment) or `null` (not signed in, signed in some other way such as an API key, or the bridge cannot tell). `auth_expires_at` (ISO 8601 UTC) is set for a key the bridge saved itself: saved plus 365 days, the bridge's own count, since Claude does not report it. `null` for a key it did not save. A change to either is sent as `providers_update`.
 
 #### Additive field: `space_files`
 
@@ -2850,6 +2850,7 @@ Rules the bridge holds:
 - One attempt at a time per bridge. A `cli_auth_start` while one runs is answered `already_running` for the new attempt; the running one is left alone.
 - An attempt without a code is stopped after 10 minutes and answered `expired`.
 - The link and the code are never logged, put in an error or kept after the attempt. A log line names the attempt id and the outcome only.
+- The sign-in that succeeded last is the one runs use. A stored key wins over Claude's own sign-in, so after `method: "login"` the bridge empties the stored key's line in its token file, and only after Claude reports, asked without that key, that it is signed in. Until then, and after any attempt that fails, the old key stays in use. Other named tokens in the file are left as they are.
 - Nothing is retried by itself. Every attempt ends in exactly one `cli_auth_result`.
 - After every attempt the bridge checks the sign-in again and sends `providers_update` when `signed_in` changed.
 
@@ -2886,7 +2887,7 @@ The code the person copied from the sign-in page, written to the CLI's standard 
 { "type": "cli_auth_result", "provider": "claude", "attempt": "cla-1f2e3d", "ok": false, "reason": "wrong_code" }
 ```
 
-`ok: true` when the CLI exited cleanly and its status says it is signed in. Otherwise `reason` is one of `wrong_code` (the CLI refused the code), `expired` (no code within 10 minutes, or a code for an attempt that is gone), `cancelled`, `already_running`, `not_supported` or `failed` (the CLI could not be started, ended without a code, or still reports no sign-in).
+`ok: true` when the CLI exited cleanly and its status says it is signed in the way that was asked for, so from the next run on that sign-in is the one used. Otherwise `reason` is one of `wrong_code` (the CLI refused the code), `expired` (no code within 10 minutes, or a code for an attempt that is gone), `cancelled`, `already_running`, `not_supported`, `environment_key` (a key in the bridge's own environment, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, wins over any sign-in; the bridge cannot remove it, so it starts nothing: whoever set it on the machine removes it there and restarts the bridge) or `failed` (the CLI could not be started, ended without a code, or still reports no sign-in).
 
 ### Server → Bridge: `cli_auth_cancel`
 
@@ -2902,7 +2903,7 @@ Stops the attempt; answered `cancelled`. A cancel for no running attempt is igno
 { "type": "cli_auth_sign_out", "provider": "claude", "attempt": "cla-9a8b7c" }
 ```
 
-Revision 2. Signs the CLI out on this machine: the active line of the token file is emptied and its record removed, and `claude auth logout` ends the CLI's own sign-in. Answered with one `cli_auth_result` (`ok: true` when the CLI reports no sign-in afterwards, else `failed`), followed by a `providers_update`. Refused `already_running` while a sign-in attempt runs.
+Revision 2. Signs the CLI out on this machine: the active line of the token file is emptied and its record removed, and `claude auth logout` ends the CLI's own sign-in. Answered with one `cli_auth_result` (`ok: true` when the CLI reports no sign-in afterwards; `environment_key` when only a key in the bridge's own environment, which it cannot remove, is left; else `failed`), followed by a `providers_update`. Refused `already_running` while a sign-in attempt runs.
 
 ---
 

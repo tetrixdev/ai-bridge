@@ -75,7 +75,8 @@ function runner(opts: { enterDelayMs?: number; answerTimeoutMs?: number; keySett
       if (opts.saveFails) throw new Error(`disk full ${key}`);
       saved.push(key);
     },
-    signedIn: async () => (opts.signedIn === undefined ? true : opts.signedIn),
+    status: async () => ({ signed_in: opts.signedIn === undefined ? true : opts.signedIn, auth_method: 'token' }),
+    environmentKey: () => false,
     signOut: opts.signOut,
     enterDelayMs: opts.enterDelayMs ?? 0,
     answerTimeoutMs: opts.answerTimeoutMs,
@@ -136,10 +137,11 @@ describe('finding the key', () => {
 });
 
 describe('how Claude is signed in', () => {
-  it('reads a key from authMethod oauth_token, anything else signed in as login', () => {
+  it('reads a key from authMethod oauth_token, its own sign-in from claude.ai, and nothing from an API key', () => {
     expect(authMethodFromStatus('{"loggedIn": true, "authMethod": "oauth_token"}')).toBe('token');
     expect(authMethodFromStatus('{"loggedIn": true, "authMethod": "claude.ai"}')).toBe('login');
     expect(authMethodFromStatus('{"loggedIn": false, "authMethod": "none"}')).toBeNull();
+    expect(authMethodFromStatus('{"loggedIn": true, "authMethod": "api_key"}')).toBeNull();
     expect(authMethodFromStatus('nonsense')).toBeNull();
   });
 
