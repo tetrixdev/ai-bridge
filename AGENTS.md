@@ -118,7 +118,7 @@ Node 22 or newer (CI runs 22 and 24).
 - 0027 Codex turns run on `codex exec --json` with the prompt on stdin; only `usage_request` asks `codex app-server`.
 - 0028 `--mcp-from-claude`: Claude Code's user-scope MCP servers join the upstreams, per bridge, off unless the operator opts in.
 - 0029 Claude's own sign-in may be relayed for the person's own account (`cli_auth_*`): link out, code in; no password, no automated step at Anthropic.
-- 0030 The bridge may run `claude setup-token` for the person (`cli_auth` revision 2); the key goes into the token file of 0017 and never leaves the machine.
+- 0030 The bridge may run `claude setup-token` for the person (`cli_auth` revision 2); the key goes into the token file of 0017 and never leaves the machine; the sign-in made last is the one in use.
 
 Full records and status: [docs/decisions/README.md](docs/decisions/README.md).
 Before changing what one covers, read it; if your change contradicts an

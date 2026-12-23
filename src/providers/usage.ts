@@ -1,11 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { createLogger } from '../utils/logger.js';
 import { activeClaudeLogin } from './claude-login.js';
-import { currentClaudeToken } from './claude-token.js';
+import { currentClaudeToken, tokenFingerprint as fingerprint } from './claude-token.js';
 
 const log = createLogger('usage');
 
@@ -136,11 +136,6 @@ export async function readClaudeUsage(): Promise<UsageAnswer> {
     // An unreadable profiles directory only costs a finer key.
   }
   return remembered(profile ? `cli:${profile}` : 'cli', accessToken);
-}
-
-/** A stable name for a token that reveals nothing of it. */
-function fingerprint(token: string): string {
-  return createHash('sha256').update(token).digest('hex').slice(0, 16);
 }
 
 async function readState(): Promise<State> {

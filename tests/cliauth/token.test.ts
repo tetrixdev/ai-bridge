@@ -11,7 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { authMethodFromStatus, CliAuthRunner, CLI_AUTH_REVISION } from '../../src/cliauth/claude.js';
 import { findClaudeKey, plainTerminalText, ptyCommandFor } from '../../src/cliauth/token.js';
-import { clearClaudeToken, parseClaudeEnv, readClaudeTokenRecord, saveClaudeToken } from '../../src/providers/claude-token.js';
+import {
+  applyClaudeToken, clearClaudeToken, parseClaudeEnv, readClaudeTokenRecord, saveClaudeToken, useClaudeToken, useClaudeTokenFile,
+} from '../../src/providers/claude-token.js';
 import { setLogFile, closeLogFile } from '../../src/utils/logger.js';
 
 const URL = 'https://claude.ai/oauth/authorize?code=true&client_id=abc&state=xyz';
@@ -32,7 +34,7 @@ class FakePty extends EventEmitter {
   }
   kill(signal: string): boolean {
     this.signalCode = signal;
-    setImmediate(() => this.emit('exit', null, signal));
+    setImmediate(() => { this.emit('exit', null, signal); this.emit('close', null, signal); });
     return true;
   }
   /** As Claude Code 2.1.352 prints it in a terminal: cursor moves between words, an OSC 8 link. */
@@ -51,6 +53,7 @@ class FakePty extends EventEmitter {
   exit(code: number): void {
     this.exitCode = code;
     this.emit('exit', code, null);
+    this.emit('close', code, null);
   }
 }
 
@@ -61,7 +64,7 @@ let dir: string;
 
 const tick = () => new Promise((r) => setImmediate(r));
 
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 function runner(opts: { enterDelayMs?: number; answerTimeoutMs?: number; keySettleMs?: number; pty?: boolean; signedIn?: boolean | null; saveFails?: boolean; signOut?: () => Promise<void> } = {}): CliAuthRunner {
   return new CliAuthRunner((m) => frames.push(m as unknown as Record<string, unknown>), {
@@ -118,7 +121,7 @@ describe('the pseudo-terminal', () => {
   });
 
   it('makes the terminal wide, so the key is not wrapped', () => {
-    expect(ptyCommandFor('linux', true)!.args[1]).toContain('stty cols 1000');
+    expect(ptyCommandFor('linux', true)!.args[1]).toBe('stty cols 1000 && exec claude setup-token');
   });
 });
 
@@ -129,6 +132,10 @@ describe('finding the key', () => {
 
   it('not in output without one', () => {
     expect(findClaudeKey('Paste code here if prompted > sk-ant-oat01-short')).toBeNull();
+  });
+
+  it('never a part of a longer one', () => {
+    expect(findClaudeKey(`sk-ant-oat01-${'x'.repeat(600)}`)).toBeNull();
   });
 
   it('keeps words apart where the screen moved the cursor', () => {
@@ -197,6 +204,37 @@ describe('a sign-in for a year', () => {
     await wait(120);
     expect(saved).toEqual([KEY]);
     expect(frames.filter((f) => f['type'] === 'cli_auth_result')).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 'a1', ok: true }]);
+  });
+
+  it('saves the key when its end arrives after the command already ended', async () => {
+    const r = runner();
+    r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1', method: 'token' });
+    ptys[0].printLink();
+    await tick();
+    r.handle({ type: 'cli_auth_code', provider: 'claude', attempt: 'a1', code: CODE });
+    ptys[0].stdout.write(KEY.slice(0, 80));
+    await tick();
+    ptys[0].exitCode = 0;
+    ptys[0].emit('exit', 0, null);
+    ptys[0].stdout.write(`${KEY.slice(80)}\r\n`);
+    await tick();
+    ptys[0].emit('close', 0, null);
+    await tick();
+    expect(saved).toEqual([KEY]);
+    expect(frames.at(-1)).toMatchObject({ ok: true });
+  });
+
+  it('saves the key when Claude finished in a browser on the machine, without a code', async () => {
+    const r = runner();
+    r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1', method: 'token' });
+    ptys[0].printLink();
+    await tick();
+    ptys[0].stdout.write(`${KEY}\r\n`);
+    await tick();
+    ptys[0].exit(0);
+    await tick();
+    expect(saved).toEqual([KEY]);
+    expect(frames.at(-1)).toMatchObject({ ok: true });
   });
 
   it('never puts the key or the code in a frame or a log line', async () => {
@@ -286,11 +324,30 @@ describe('signing out', () => {
     expect(frames).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 's1', ok: false, reason: 'failed' }]);
   });
 
-  it('is refused while a sign-in runs', async () => {
-    const r = runner({ signOut: async () => undefined });
+  it('answers failed when Claude cannot say', async () => {
+    const r = runner({ signedIn: null, signOut: async () => undefined });
+    await r.signOut('claude', 's1');
+    expect(frames.at(-1)).toMatchObject({ attempt: 's1', ok: false, reason: 'failed' });
+  });
+
+  it('stops a sign-in that still waits first, and starts only when that has ended', async () => {
+    let signalAtSignOut: string | null = null;
+    const r = runner({ signedIn: false, signOut: async () => { signalAtSignOut = ptys[0].signalCode; } });
     r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1', method: 'token' });
     await r.signOut('claude', 's1');
-    expect(frames.at(-1)).toEqual({ type: 'cli_auth_result', provider: 'claude', attempt: 's1', ok: false, reason: 'already_running' });
+    expect(signalAtSignOut).toBe('SIGTERM');
+    expect(frames).toEqual([
+      { type: 'cli_auth_result', provider: 'claude', attempt: 'a1', ok: false, reason: 'cancelled' },
+      { type: 'cli_auth_result', provider: 'claude', attempt: 's1', ok: true },
+    ]);
+  });
+
+  it('is refused while another sign-out runs', async () => {
+    const r = runner({ signedIn: false, signOut: () => wait(20) });
+    const first = r.signOut('claude', 's1');
+    await r.signOut('claude', 's2');
+    expect(frames).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 's2', ok: false, reason: 'already_running' }]);
+    await first;
   });
 });
 
@@ -330,5 +387,51 @@ describe('the token file', () => {
 
   it('signing out without a file is fine', () => {
     expect(() => clearClaudeToken(join(dir, 'none.env'))).not.toThrow();
+  });
+
+  it('empties every line of the slot, however its name is spelled, so no second key becomes active', () => {
+    const path = join(dir, 'claude-env');
+    writeFileSync(path, `export CLAUDE_CODE_OAUTH_TOKEN_Work=${KEY}\nCLAUDE_CODE_OAUTH_TOKEN_WORK=${OTHER_KEY}\nCLAUDE_TOKEN_ACTIVE=work\n`, { mode: 0o600 });
+    clearClaudeToken(path);
+    expect(readFileSync(path, 'utf8')).toBe('export CLAUDE_CODE_OAUTH_TOKEN_Work=\nCLAUDE_CODE_OAUTH_TOKEN_WORK=\nCLAUDE_TOKEN_ACTIVE=work\n');
+  });
+
+  it('a renewed key is the active one when the slot is spelled in lower case', () => {
+    const path = join(dir, 'claude-env');
+    writeFileSync(path, `CLAUDE_CODE_OAUTH_TOKEN_work=${OTHER_KEY}\nCLAUDE_TOKEN_ACTIVE=work\n`, { mode: 0o600 });
+    saveClaudeToken(path, KEY);
+    expect(parseClaudeEnv(readFileSync(path, 'utf8'))).toBe(KEY);
+  });
+
+  it('does not write a key where no run would read it', () => {
+    const path = join(dir, 'claude-env');
+    const text = 'CLAUDE_TOKEN_ACTIVE=not a name\n';
+    writeFileSync(path, text, { mode: 0o600 });
+    expect(() => saveClaudeToken(path, KEY)).toThrow(/not a valid name/);
+    expect(readFileSync(path, 'utf8')).toBe(text);
+  });
+
+  it('an end belongs to its own key: not to another slot, nor to a key pasted over it', () => {
+    const path = join(dir, 'claude-env');
+    writeFileSync(path, `CLAUDE_CODE_OAUTH_TOKEN_WORK=\nCLAUDE_CODE_OAUTH_TOKEN_HOME=${OTHER_KEY}\nCLAUDE_TOKEN_ACTIVE=work\n`, { mode: 0o600 });
+    const record = saveClaudeToken(path, KEY);
+    useClaudeToken(path, 'home');
+    expect(readClaudeTokenRecord(path)).toBeNull();
+    useClaudeToken(path, 'work');
+    expect(readClaudeTokenRecord(path)).toEqual(record);
+    writeFileSync(path, `CLAUDE_CODE_OAUTH_TOKEN_WORK=${OTHER_KEY}\nCLAUDE_TOKEN_ACTIVE=work\n`);
+    expect(readClaudeTokenRecord(path)).toBeNull();
+  });
+
+  it('a default file made later, through another bridge, is read from the next run on', () => {
+    const path = join(dir, 'later', 'claude-token.env');
+    const heard: string[] = [];
+    useClaudeTokenFile(path, (outcome) => heard.push(outcome.status), true);
+    const next = () => { const env: NodeJS.ProcessEnv = {}; applyClaudeToken(env); return env['CLAUDE_CODE_OAUTH_TOKEN']; };
+    expect(next()).toBeUndefined();
+    saveClaudeToken(path, KEY);
+    expect(next()).toBe(KEY);
+    expect(heard).toEqual(['loaded']);
+    useClaudeTokenFile(null);
   });
 });

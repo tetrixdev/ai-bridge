@@ -3,7 +3,7 @@ status: accepted
 date: 2026-12-15
 supersedes:
 superseded_by:
-revisit_when: Anthropic's terms say otherwise about relaying its sign-in, Claude Code changes how `claude auth login` asks for the code, another CLI needs the same, or an application wants to sign out or switch accounts from the browser
+revisit_when: Anthropic's terms say otherwise about relaying its sign-in, Claude Code changes how `claude auth login` asks for the code, or another CLI needs the same
 ---
 # Claude's own sign-in may be relayed for the person's own account
 

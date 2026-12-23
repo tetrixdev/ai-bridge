@@ -19,12 +19,12 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import type { BridgeToServerMessage } from '../protocol/types.js';
 import {
-  adoptClaudeTokenFile, applyClaudeToken, clearClaudeToken, configuredClaudeTokenFile, defaultClaudeTokenFile,
-  readClaudeTokenRecord, saveClaudeToken,
+  applyClaudeToken, clearClaudeToken, configuredClaudeTokenFile, defaultClaudeTokenFile, readClaudeTokenRecord,
+  saveClaudeToken, useClaudeTokenFile,
 } from '../providers/claude-token.js';
 import { stripCredentials } from '../providers/env.js';
 import { createLogger } from '../utils/logger.js';
-import { findClaudeKey, ptyCommand, PTY_COLUMNS, refusedCode, type PtyCommand } from './token.js';
+import { findClaudeKey, plainTerminalText, ptyCommand, PTY_COLUMNS, refusedCode, type PtyCommand } from './token.js';
 
 const log = createLogger('CliAuth');
 
@@ -42,6 +42,9 @@ export const CLI_AUTH_ANSWER_TIMEOUT_MS = 90 * 1000;
 
 /** How long the output must be quiet after a key before the key counts, when Claude does not exit. */
 export const CLI_AUTH_KEY_SETTLE_MS = 3000;
+
+/** How long after its exit the command's last output may still arrive, when something keeps its pipes open. */
+const DRAIN_MS = 1000;
 
 /** The providers whose sign-in this bridge can run. */
 export const CLI_AUTH_PROVIDERS = ['claude'] as const;
@@ -76,11 +79,12 @@ interface Attempt {
   urlSent: boolean;
   codeSent: boolean;
   finished: boolean;
-  /** The key is being saved; a later exit of the command changes nothing. */
+  /** The sign-in succeeded and is being put to use: no cancel, time limit or later exit changes it. */
   accepting: boolean;
   timer: NodeJS.Timeout;
   enterTimer?: NodeJS.Timeout;
   settleTimer?: NodeJS.Timeout;
+  drainTimer?: NodeJS.Timeout;
 }
 
 export interface CliAuthOptions {
@@ -105,10 +109,9 @@ export interface CliAuthOptions {
   signOut?: () => Promise<void>;
 }
 
-/** The first https link in what `claude auth login` printed, without terminal colour codes. */
+/** The sign-in link in what Claude printed; null until something follows it, since output arrives in pieces. */
 export function parseAuthorizationUrl(output: string): string | null {
-  const plain = output.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').replace(/\u001b\][^\u0007]*\u0007/g, '');
-  const match = plain.match(/https:\/\/[^\s"'<>]+/);
+  const match = plainTerminalText(output).match(/https:\/\/[^\s"'<>\u0007\u001b]*\/oauth\/authorize\?[^\s"'<>\u0007\u001b]+(?=[\s"'<>\u0007\u001b])/);
 
   return match ? match[0] : null;
 }
@@ -167,7 +170,8 @@ export function claudeAuthState(storedKey = true, timeoutMs = 10_000): Promise<C
 const defaultSpawn: Spawn = (command, args, method) => spawn(command, args, {
   stdio: ['pipe', 'pipe', 'pipe'],
   env: method === 'token'
-    ? { ...stripCredentials({ ...process.env }), TERM: 'xterm', COLUMNS: String(PTY_COLUMNS), LINES: '50' }
+    // `script` runs its command through $SHELL, which for a service user may be one that refuses.
+    ? { ...stripCredentials({ ...process.env }), SHELL: '/bin/sh', TERM: 'xterm', COLUMNS: String(PTY_COLUMNS), LINES: '50' }
     : { ...stripCredentials({ ...process.env }), NO_COLOR: '1' },
 });
 
@@ -176,7 +180,7 @@ function defaultSaveKey(key: string): void {
   const configured = configuredClaudeTokenFile();
   const path = configured ?? defaultClaudeTokenFile();
   saveClaudeToken(path, key);
-  if (configured === null) adoptClaudeTokenFile(path);
+  if (configured === null) useClaudeTokenFile(path);
 }
 
 function defaultRetireKey(): void {
@@ -185,9 +189,25 @@ function defaultRetireKey(): void {
 
 /** Empty the key of the token file and end Claude's own sign-in. */
 async function defaultSignOut(): Promise<void> {
-  defaultRetireKey();
+  let failure: unknown;
+  try {
+    defaultRetireKey();
+  } catch (err) {
+    failure = err;
+  }
   await new Promise<void>((resolve) => {
     execFile('claude', ['auth', 'logout'], { timeout: 30_000, env: stripCredentials({ ...process.env }) }, () => resolve());
+  });
+  if (failure !== undefined) throw failure;
+}
+
+/** Resolves when the command has ended, or after three seconds. */
+function ended(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 3000);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
   });
 }
 
@@ -207,9 +227,14 @@ export class CliAuthRunner {
     this.timeoutMs = options.timeoutMs ?? CLI_AUTH_TIMEOUT_MS;
   }
 
-  /** Whether an attempt is running now. */
+  /** Whether an attempt or a sign-out is running now. */
   running(): boolean {
     return this.signingOut || (this.current !== null && !this.current.finished);
+  }
+
+  /** Whether something runs that must reach its end: a sign-out, or a sign-in being put to use. */
+  private busy(): boolean {
+    return this.signingOut || (this.current !== null && !this.current.finished && this.current.accepting);
   }
 
   handle(message: { type: string; provider?: unknown; attempt?: unknown; code?: unknown; method?: unknown }): void {
@@ -232,7 +257,7 @@ export class CliAuthRunner {
       this.result(provider, attempt, false, 'not_supported');
       return;
     }
-    if (this.running()) {
+    if (this.busy()) {
       this.result(provider, attempt, false, 'already_running');
       return;
     }
@@ -255,6 +280,9 @@ export class CliAuthRunner {
       ({ command, args } = pty);
     }
 
+    // The server keeps one attempt itself, so a start while one waits here means it lost that one (a restart).
+    if (this.current !== null) this.stop(this.current, 'cancelled');
+
     let child: ChildProcess;
     try {
       child = this.spawnFn(command, args, method);
@@ -272,9 +300,10 @@ export class CliAuthRunner {
     log.info('Sign-in started', { provider, attempt, method });
 
     const onOutput = (chunk: Buffer | string): void => {
-      if (current.finished) return;
+      if (current.finished || current.accepting) return;
       if (current.urlSent) {
-        if (current.method === 'token' && current.codeSent) this.watchForKey(current, chunk);
+        // Also before a code: with a browser on this machine Claude can finish without one.
+        if (current.method === 'token') this.watchForKey(current, chunk);
         return;
       }
       current.output = (current.output + chunk.toString()).slice(-MAX_OUTPUT);
@@ -295,7 +324,11 @@ export class CliAuthRunner {
     child.stderr?.on('data', onOutput);
     child.stdin?.on('error', () => undefined);
     child.on('error', () => this.finish(current, false, 'failed'));
-    child.on('exit', (code) => void this.exited(current, code));
+    // `close`, not `exit`: the end of the output, where the key is, can arrive after the exit.
+    child.on('close', (code) => void this.exited(current, code));
+    child.on('exit', (code) => {
+      current.drainTimer = setTimeout(() => void this.exited(current, code), DRAIN_MS);
+    });
   }
 
   code(provider: string, attempt: string, code: unknown): void {
@@ -304,8 +337,8 @@ export class CliAuthRunner {
       this.result(provider, attempt, false, 'expired');
       return;
     }
-    if (typeof code !== 'string' || code.trim() === '' || code.length > MAX_CODE || /[\r\n]/.test(code)) {
-      log.warn('Sign-in code refused: not a single line', { provider, attempt });
+    if (typeof code !== 'string' || code.trim() === '' || code.length > MAX_CODE || /[\u0000-\u001f\u007f]/.test(code)) {
+      log.warn('Sign-in code refused: not one line of plain text', { provider, attempt });
       this.stop(current, 'wrong_code');
       return;
     }
@@ -321,14 +354,14 @@ export class CliAuthRunner {
       current.enterTimer = setTimeout(() => {
         if (!current.finished) current.child.stdin?.write('\r');
       }, this.options.enterDelayMs ?? CLI_AUTH_ENTER_DELAY_MS);
-      clearTimeout(current.timer);
-      current.timer = setTimeout(() => {
-        log.warn('Claude gave no answer to the code in time', { provider, attempt });
-        this.stop(current, 'failed');
-      }, this.options.answerTimeoutMs ?? CLI_AUTH_ANSWER_TIMEOUT_MS);
     } else {
       current.child.stdin?.write(`${code}\n`);
     }
+    clearTimeout(current.timer);
+    current.timer = setTimeout(() => {
+      log.warn('Claude gave no answer to the code in time', { provider, attempt });
+      this.stop(current, 'failed');
+    }, this.options.answerTimeoutMs ?? CLI_AUTH_ANSWER_TIMEOUT_MS);
     log.info('Sign-in code passed to the CLI', { provider, attempt });
   }
 
@@ -351,13 +384,17 @@ export class CliAuthRunner {
       this.result(provider, attempt, false, 'not_supported');
       return;
     }
-    if (this.running()) {
+    if (this.busy()) {
       this.result(provider, attempt, false, 'already_running');
       return;
     }
     this.signingOut = true;
     log.info('Sign-out started', { provider, attempt });
     try {
+      if (this.current !== null && !this.current.finished) {
+        this.stop(this.current, 'cancelled');
+        await ended(this.current.child);
+      }
       await (this.options.signOut ?? defaultSignOut)();
       const ok = !this.environmentKey() && (await this.status(true)).signed_in === false;
       this.result(provider, attempt, ok, ok ? undefined : this.environmentKey() ? 'environment_key' : 'failed', 'Sign-out result');
@@ -381,7 +418,7 @@ export class CliAuthRunner {
   }
 
   private stop(current: Attempt, reason: CliAuthReason): void {
-    if (current.finished) return;
+    if (current.finished || current.accepting) return;
     this.kill(current.child);
     this.finish(current, false, reason);
   }
@@ -403,7 +440,7 @@ export class CliAuthRunner {
     const key = findClaudeKey(current.output);
     if (key === null) {
       // Claude does not exit on a refused code: it offers "Press Enter to retry".
-      if (refusedCode(current.output)) this.stop(current, 'wrong_code');
+      if (current.codeSent && refusedCode(current.output)) this.stop(current, 'wrong_code');
       return;
     }
     // Not kept from the first sight only: a key can arrive split over writes.
@@ -411,9 +448,8 @@ export class CliAuthRunner {
     clearTimeout(current.settleTimer);
     current.settleTimer = setTimeout(() => {
       if (current.finished || current.accepting) return;
-      const accepted = this.acceptKey(current);
+      void this.acceptKey(current);
       this.kill(current.child);
-      void accepted;
     }, this.options.keySettleMs ?? CLI_AUTH_KEY_SETTLE_MS);
   }
 
@@ -421,15 +457,19 @@ export class CliAuthRunner {
     clearTimeout(current.timer);
     clearTimeout(current.enterTimer);
     clearTimeout(current.settleTimer);
+    clearTimeout(current.drainTimer);
   }
 
   private async exited(current: Attempt, code: number | null): Promise<void> {
+    clearTimeout(current.drainTimer);
     if (current.finished || current.accepting) return;
     if (current.method === 'token') {
       await this.exitedToken(current, code);
       return;
     }
     if (code === 0) {
+      current.accepting = true;
+      this.clearTimers(current);
       const ok = await this.acceptLogin(current);
       this.finish(current, ok, ok ? undefined : 'failed');
       return;

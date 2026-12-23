@@ -1,6 +1,6 @@
 /**
- * The sign-in for a year against the real `claude` and `script`, in a throwaway home, with a
- * made-up code as long as a real one: no account is signed in and nothing is saved. Run with AIB_LIVE=1.
+ * Both sign-ins against the real `claude` (and `script`), in a throwaway home, with a made-up code
+ * as long as a real one: no account is signed in and nothing is saved. Run with AIB_LIVE=1.
  */
 import { describe, it, expect } from 'vitest';
 import { mkdtempSync, existsSync, rmSync } from 'node:fs';
@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CliAuthRunner } from '../../src/cliauth/claude.js';
 
-describe.skipIf(process.env['AIB_LIVE'] !== '1')('claude setup-token in the pseudo-terminal', () => {
-  it('hands out the link and ends a made-up code as wrong_code, saving nothing', async () => {
+describe.skipIf(process.env['AIB_LIVE'] !== '1')('the real sign-in commands', () => {
+  it.each(['login', 'token'])('%s: hands out the link and ends a made-up code as wrong_code, saving nothing', async (method) => {
     const home = mkdtempSync(join(tmpdir(), 'aib-live-year-'));
     const realHome = process.env['HOME'];
     process.env['HOME'] = home;
@@ -22,7 +22,7 @@ describe.skipIf(process.env['AIB_LIVE'] !== '1')('claude setup-token in the pseu
           if (m.type === 'cli_auth_required') setTimeout(() => runner.code('claude', 'live', `${'A'.repeat(43)}#${'B'.repeat(43)}`), 1500);
           if (m.type === 'cli_auth_result') resolve();
         }, { saveKey: () => { saved++; }, status: async () => ({ signed_in: false, auth_method: null }), environmentKey: () => false, timeoutMs: 90_000 });
-        runner.start('claude', 'live', 'token');
+        runner.start('claude', 'live', method);
       });
       await done;
     } finally {

@@ -131,6 +131,23 @@ describe('handshake', () => {
     });
   });
 
+  it('a sign-in answer that found no connection is sent after the next welcome, the result only', async () => {
+    await start();
+    const inner = bridge as unknown as { sendCliAuth(m: Record<string, unknown>): void };
+    const closed = new Promise<void>((r) => socket.once('close', () => r()));
+    socket.close();
+    await closed;
+    await new Promise((r) => setTimeout(r, 50));
+    inner.sendCliAuth({ type: 'cli_auth_required', provider: 'claude', attempt: 'a1', authorization_url: 'https://x.test/', expires_at: '' });
+    inner.sendCliAuth({ type: 'cli_auth_result', provider: 'claude', attempt: 'a1', ok: true });
+    frames.length = 0;
+    await waitFor((f) => f['type'] === 'hello', 'second hello', 15000);
+    expect(frames.some((f) => String(f['type']).startsWith('cli_auth_'))).toBe(false);
+    socket.send(JSON.stringify({ type: 'welcome', session_id: 'conn-2', tools: [], config: { heartbeat_interval: 30, request_timeout: 30 }, cli_isolation: 'workspace' }));
+    await waitFor((f) => f['type'] === 'cli_auth_result', 'held result');
+    expect(frames.filter((f) => String(f['type']).startsWith('cli_auth_'))).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 'a1', ok: true }]);
+  }, 20000);
+
   it('a bridge without upstreams answers upstream_auth_start with unknown_server', async () => {
     await start();
     socket.send(JSON.stringify({ type: 'upstream_auth_start', server: 'kz' }));

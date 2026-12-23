@@ -5,10 +5,11 @@
  * used, before Claude's own sign-in. Fake keys only.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { claudeAuthState, CliAuthRunner } from '../../src/cliauth/claude.js';
+import { ptyCommand } from '../../src/cliauth/token.js';
 import { applyClaudeToken, useClaudeTokenFile } from '../../src/providers/claude-token.js';
 
 const KEY = `sk-ant-oat01-${'Stored_key-0123456'.repeat(5)}`;
@@ -32,11 +33,18 @@ case "$1 $2" in
     [ -f "$HOME/forgets" ] && exit 0
     mkdir -p "$HOME/.claude" && echo '{}' > "$cred" ;;
   "auth logout") rm -f "$cred" ;;
+  "setup-token ")
+    [ -t 0 ] || exit 1
+    echo "https://claude.com/cai/oauth/authorize?code=true&state=xyz"
+    printf 'Paste code here if prompted > '
+    read -r code
+    [ "$code" = "good#state" ] || { echo "OAuth error: That code wasn't accepted. Press Enter to retry"; read -r again; exit 1; }
+    echo "Your OAuth token:"; cat "$HOME/new-key"; echo "Store this token securely." ;;
 esac
 `;
 
 const saved: Record<string, string | undefined> = {};
-const TOUCHED = ['HOME', 'PATH', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'AI_BRIDGE_DATA_DIR'];
+const TOUCHED = ['HOME', 'PATH', 'SHELL', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'AI_BRIDGE_DATA_DIR'];
 let home: string;
 let file: string;
 
@@ -63,13 +71,13 @@ function tokenFile(text: string): void {
 }
 
 /** Runs one normal sign-in to its end and gives back the result frame. */
-async function signIn(code = 'good#state'): Promise<Record<string, unknown>> {
+async function signIn(code = 'good#state', method: 'login' | 'token' = 'login'): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {
     const runner: CliAuthRunner = new CliAuthRunner((m) => {
       if (m.type === 'cli_auth_required') runner.code('claude', 'a1', code);
       if (m.type === 'cli_auth_result') resolve(m as unknown as Record<string, unknown>);
     });
-    runner.start('claude', 'a1', 'login');
+    runner.start('claude', 'a1', method);
   });
 }
 
@@ -122,6 +130,32 @@ describe('a normal sign-in while a key for a year is stored', () => {
     expect(await signIn()).toMatchObject({ ok: false, reason: 'failed' });
     expect(keyOfNextRun()).toBe(KEY);
   });
+});
+
+describe.skipIf(ptyCommand() === null)('a sign-in for a year, in a real pseudo-terminal', () => {
+  it('takes over from a normal sign-in, also for a user whose shell refuses; signing out ends both', async () => {
+    process.env['SHELL'] = '/bin/false';
+    useClaudeTokenFile(file, undefined, true);
+    writeFileSync(join(home, 'new-key'), `${KEY}\n`);
+    expect(await signIn()).toMatchObject({ ok: true });
+    expect(await signIn('good#state', 'token')).toMatchObject({ ok: true });
+
+    expect(keyOfNextRun()).toBe(KEY);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(await claudeAuthState()).toMatchObject({ signed_in: true, auth_method: 'token', auth_expires_at: expect.stringMatching(/Z$/) });
+
+    const frames: unknown[] = [];
+    await new CliAuthRunner((m) => frames.push(m)).signOut('claude', 's1');
+    expect(frames).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 's1', ok: true }]);
+    expect(await claudeAuthState()).toEqual({ signed_in: false, auth_method: null, auth_expires_at: null });
+  }, 20_000);
+
+  it('a refused code leaves the stored key in use', async () => {
+    tokenFile(`CLAUDE_CODE_OAUTH_TOKEN=${OTHER}\n`);
+
+    expect(await signIn('made-up', 'token')).toMatchObject({ ok: false, reason: 'wrong_code' });
+    expect(keyOfNextRun()).toBe(OTHER);
+  }, 20_000);
 });
 
 describe('a key the bridge cannot remove', () => {

@@ -28,11 +28,13 @@ frames):
 - It relays Claude's link out and the code back, exactly as for 0029.
 - It catches the key Claude prints at the end and writes it straight into the
   token file of decision 0017 (0600, through `writePrivateFile`): the file
-  named by `--claude-env`, else `~/.ai-bridge/claude-token.env`. A record beside
-  it, `<token file>.meta.json` (0600), holds only when it was saved and when it
-  ends (saved + 365 days, our own count: Claude does not report the end).
-- It replaces an earlier key only after the new one was caught from a command
-  that ended cleanly, so a failed renewal leaves the old key working.
+  named by `--claude-env`, else `~/.ai-bridge/claude-token.env`, which every
+  bridge without `--claude-env` reads as soon as it exists. A record beside it,
+  `<token file>.meta.json` (0600), holds when the key was saved and when it ends
+  (saved + 365 days, our own count: Claude does not report the end), under a
+  one-way fingerprint of that key, so it never speaks for another one.
+- It replaces an earlier key only after the new one was caught whole, from a
+  command that ended cleanly or stayed open after printing it, so a failed renewal leaves the old key working.
 - The sign-in made last is the one in use. A key wins over Claude's own sign-in
   (checked on Claude Code 2.1.357: with both, `claude auth status` reports the
   key), so a normal sign-in empties the active slot of the token file, after
@@ -63,6 +65,11 @@ error or kept in memory after the attempt.
 - A headless `claude -p` run does not need `hasCompletedOnboarding` (checked on
   Claude Code 2.1.352 with a fresh home: it goes straight to the API), so the
   bridge does not write `~/.claude.json`.
+- A bridge with `--claude-env` keeps its own file: a sign-in through another
+  bridge of the same user does not change which key it uses.
+- A server can sign the machine in and out without a flag of the operator. It
+  can already run turns on that sign-in, and a sign-in needs a person at
+  Anthropic; a sign-out only costs signing in again.
 - A terminal `claude` on the machine does not read the bridge's key file; it
   keeps its own sign-in.
 - Checked on Claude Code 2.1.352 in a pseudo-terminal: it prints the link as

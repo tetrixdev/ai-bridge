@@ -27,6 +27,8 @@ import WebSocket from 'ws';
 import type {
   ProviderCapability,
   BridgeToServerMessage,
+  CliAuthRequiredMessage,
+  CliAuthResultMessage,
   StreamMessage,
   ServerToBridgeMessage,
   AiRequestMessage,
@@ -505,6 +507,9 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   // bridge restart. See refreshProviders().
   private providers: ProviderCapability[];
   private readonly cliAuth: CliAuthRunner;
+  /** `cli_auth_*` answers of an attempt that went on while the connection was down (see sendCliAuth). */
+  private heldCliAuth: (CliAuthRequiredMessage | CliAuthResultMessage)[] = [];
+  private providerRefresh = 0;
   private readonly adapters: Map<string, ProviderAdapter>;
   private readonly toolResolver = new ToolResolver();
   private readonly localExecution: LocalExecutionConfig;
@@ -736,7 +741,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     this.token = options.token;
     this.onTokenRefreshed = options.onTokenRefreshed;
     this.providers = options.providers;
-    this.cliAuth = new CliAuthRunner((message) => this.send(message), {
+    this.cliAuth = new CliAuthRunner((message) => this.sendCliAuth(message), {
       onFinished: () => void this.refreshProviders(),
     });
     this.adapters = options.adapters;
@@ -2285,6 +2290,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
    * disrupt an active connection.
    */
   private async refreshProviders(): Promise<void> {
+    const run = ++this.providerRefresh;
     let detected: ProviderCapability[];
     try {
       detected = await detectProviders();
@@ -2307,6 +2313,9 @@ export class Bridge extends EventEmitter<BridgeEvents> {
         .map((p) => `${p.name}:${String(p.signed_in ?? '')}:${p.auth_method ?? ''}:${p.auth_expires_at ?? ''}`)
         .sort()
         .join(',');
+
+    // One started later knows better: a sign-in may have ended while this one was looking.
+    if (run !== this.providerRefresh) return;
 
     const before = signature(this.providers);
     const after = signature(detected);
@@ -2562,6 +2571,10 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     // Upstream sign-in: upstream_status once now, and a sign-in link for each
     // OAuth upstream that needs one, through this server's redirect address.
     this.upstream?.serverConnected(upstreamRedirectUri(message));
+
+    const heldCliAuth = this.heldCliAuth;
+    this.heldCliAuth = [];
+    for (const held of heldCliAuth) this.send(held);
 
     // Re-probe the local CLIs now that the handshake is fully complete. The
     // hello above already advertised the last-known set; if detection now
@@ -3595,6 +3608,19 @@ export class Bridge extends EventEmitter<BridgeEvents> {
 
     this.ws.send(encoded.payload);
     log.debug('Message sent', { type: message.type, bytes: Buffer.byteLength(encoded.payload, 'utf8') });
+  }
+
+  /**
+   * A sign-in goes on through a dropped connection, so what it had to say waits for the next
+   * welcome. An attempt that ended needs its link no longer: only its result is kept.
+   */
+  private sendCliAuth(message: BridgeToServerMessage): void {
+    if ((message.type !== 'cli_auth_required' && message.type !== 'cli_auth_result') || this.canWriteStream()) {
+      this.send(message);
+
+      return;
+    }
+    this.heldCliAuth = [...this.heldCliAuth.filter((held) => held.attempt !== message.attempt), message].slice(-10);
   }
 
   /** Write a message now if connected and welcomed, else drop it: never numbered or kept. */

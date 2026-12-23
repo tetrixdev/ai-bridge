@@ -21,7 +21,7 @@
  * without a restart. A token already in the bridge's own environment wins, so
  * a person can still override the file for one run.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -63,6 +63,14 @@ function pairOf(raw: string): [string, string] | null {
   return [key, value];
 }
 
+/** The slot a line's key stands for, lowercased, or null when it is no token line. */
+function slotOf(key: string): string | null {
+  if (key === CLAUDE_TOKEN_KEY) return DEFAULT_TOKEN_NAME;
+  const name = key.startsWith(`${CLAUDE_TOKEN_KEY}_`) ? key.slice(CLAUDE_TOKEN_KEY.length + 1).toLowerCase() : '';
+
+  return NAME.test(name) ? name : null;
+}
+
 /** Every token slot in the file and which one is active. */
 export function parseClaudeTokenFile(text: string): ClaudeTokenFile {
   const tokens = new Map<string, string>();
@@ -77,13 +85,10 @@ export function parseClaudeTokenFile(text: string): ClaudeTokenFile {
       if (active === null) active = value === '' ? '' : NAME.test(value.toLowerCase()) ? value.toLowerCase() : '(not a valid name)';
       continue;
     }
-    let name: string;
-    if (key === CLAUDE_TOKEN_KEY) name = DEFAULT_TOKEN_NAME;
-    else if (key.startsWith(`${CLAUDE_TOKEN_KEY}_`)) name = key.slice(CLAUDE_TOKEN_KEY.length + 1).toLowerCase();
-    else continue;
+    const name = slotOf(key);
     // The first line for a name wins, except that a filled line beats an
     // empty placeholder above it.
-    if (!NAME.test(name) || (tokens.has(name) && tokens.get(name) !== '')) continue;
+    if (name === null || (tokens.has(name) && tokens.get(name) !== '')) continue;
     tokens.set(name, value);
   }
   return { tokens, active };
@@ -146,6 +151,7 @@ export function loadClaudeToken(path: string, env: NodeJS.ProcessEnv = process.e
 /** The file set at start, or null when there is none or the environment
  *  carried a token of its own (which then wins for every run). */
 let configuredFile: string | null = null;
+let configuredMayBeMissing = false;
 let lastReported: string | null = null;
 let reporter: ((outcome: ClaudeTokenOutcome) => void) | null = null;
 
@@ -153,10 +159,13 @@ let reporter: ((outcome: ClaudeTokenOutcome) => void) | null = null;
  * Name the token file every Claude run reads. Called once at start; a token in
  * the bridge's own environment still wins over it. `report` hears an
  * outcome whenever it differs from the last one (a switch, a file gone bad),
- * so the log says which account runs use without a line per turn.
+ * so the log says which account runs use without a line per turn. With
+ * `mayBeMissing` a file that is not there is simply no token: the default file,
+ * which a sign-in for a year makes later, perhaps through another bridge.
  */
-export function useClaudeTokenFile(path: string | null, report?: (outcome: ClaudeTokenOutcome) => void): ClaudeTokenOutcome | null {
+export function useClaudeTokenFile(path: string | null, report?: (outcome: ClaudeTokenOutcome) => void, mayBeMissing = false): ClaudeTokenOutcome | null {
   configuredFile = path;
+  configuredMayBeMissing = mayBeMissing;
   lastReported = null;
   reporter = report ?? null;
   return path ? applyClaudeToken({ [CLAUDE_TOKEN_KEY]: process.env[CLAUDE_TOKEN_KEY] }) : null;
@@ -170,6 +179,10 @@ export function useClaudeTokenFile(path: string | null, report?: (outcome: Claud
  */
 export function applyClaudeToken(env: NodeJS.ProcessEnv): ClaudeTokenOutcome | null {
   if (!configuredFile) return null;
+  if (configuredMayBeMissing && !existsSync(configuredFile)) {
+    lastReported = null;
+    return null;
+  }
   const outcome = loadClaudeToken(configuredFile, env);
   const key = outcome.status === 'loaded' ? `loaded:${outcome.name}` : outcome.status === 'already_set' ? null : `${outcome.status}:${'name' in outcome ? outcome.name ?? '' : ''}`;
   if (key !== null && key !== lastReported) {
@@ -177,13 +190,6 @@ export function applyClaudeToken(env: NodeJS.ProcessEnv): ClaudeTokenOutcome | n
     reporter?.(outcome);
   }
   return outcome;
-}
-
-/** Start reading `path` for every run, keeping the reporter set at start. */
-export function adoptClaudeTokenFile(path: string): void {
-  configuredFile = path;
-  lastReported = null;
-  applyClaudeToken({});
 }
 
 /** The token file runs read now, or null when none is configured. */
@@ -307,34 +313,42 @@ export interface ClaudeTokenRecord {
   expires_at: string;
 }
 
-/** The record beside a token file: when its key was saved and when it ends. Never a key. */
+/** The records beside a token file, each under the fingerprint of the key it is about. Never a key. */
 export function claudeTokenRecordPath(path: string): string {
   return `${path}.meta.json`;
 }
 
-function lineKey(name: string): string {
-  return name === DEFAULT_TOKEN_NAME ? CLAUDE_TOKEN_KEY : `${CLAUDE_TOKEN_KEY}_${name.toUpperCase()}`;
+/** A stable name for a token that reveals nothing of it. */
+export function tokenFingerprint(token: string): string {
+  return createHash('sha256').update(token).digest('hex').slice(0, 16);
 }
 
-/** The file's text with the slot runs use set to `value`, keeping every other line. */
+/**
+ * The file's text with the slot runs use set to `value`, keeping every other
+ * line. Every line of that slot counts, however it is spelled: a second one
+ * left filled would become the active key.
+ */
 function withActiveSlot(text: string, value: string): string {
-  const file = parseClaudeTokenFile(text);
-  const name = file.active || DEFAULT_TOKEN_NAME;
-  const key = lineKey(name);
-  const lines = text === '' ? [] : text.split('\n');
-  let replaced = false;
-  const out = lines.map((raw) => {
-    const pair = pairOf(raw);
-    if (replaced || !pair || pair[0] !== key) return raw;
-    replaced = true;
-    return `${key}=${value}`;
-  });
-  if (!replaced) {
-    if (out.length && out.at(-1) === '') out.splice(out.length - 1, 0, `${key}=${value}`);
-    else out.push(`${key}=${value}`);
+  const name = parseClaudeTokenFile(text).active || DEFAULT_TOKEN_NAME;
+  if (!NAME.test(name)) {
+    if (value === '') return text;
+    throw new Error(`${CLAUDE_TOKEN_ACTIVE_KEY} in the token file is not a valid name`);
   }
-  const joined = out.join('\n');
-  return joined.endsWith('\n') ? joined : `${joined}\n`;
+  let placed = false;
+  const lines = text.split('\n').map((raw) => {
+    const pair = pairOf(raw);
+    if (!pair || slotOf(pair[0]) !== name) return raw;
+    const line = `${/^\s*export\s/.test(raw) ? 'export ' : ''}${pair[0]}=${placed ? '' : value}`;
+    placed = true;
+    return line;
+  });
+  if (!placed && value !== '') {
+    const line = `${name === DEFAULT_TOKEN_NAME ? CLAUDE_TOKEN_KEY : `${CLAUDE_TOKEN_KEY}_${name.toUpperCase()}`}=${value}`;
+    if (lines.at(-1) === '') lines.splice(lines.length - 1, 0, line);
+    else lines.push(line, '');
+  }
+
+  return lines.join('\n');
 }
 
 function currentText(path: string): string {
@@ -345,38 +359,57 @@ function currentText(path: string): string {
   return '';
 }
 
+function readRecords(path: string): Record<string, ClaudeTokenRecord> {
+  try {
+    const parsed = JSON.parse(readFileSync(claudeTokenRecordPath(path), 'utf8')) as Record<string, Partial<ClaudeTokenRecord> | null>;
+    return Object.fromEntries(Object.entries(parsed).filter((e): e is [string, ClaudeTokenRecord] =>
+      typeof e[1]?.saved_at === 'string' && typeof e[1].expires_at === 'string'));
+  } catch {
+    return {};
+  }
+}
+
+/** Keep only the records of keys that are in one of `texts`, with `added` among them. */
+function writeRecords(path: string, texts: string[], added: Record<string, ClaudeTokenRecord> = {}): void {
+  const present = new Set(texts.flatMap((text) => [...parseClaudeTokenFile(text).tokens.values()]).filter((t) => t !== '').map(tokenFingerprint));
+  const kept = Object.entries({ ...readRecords(path), ...added }).filter(([key]) => present.has(key));
+  if (kept.length === 0) rmSync(claudeTokenRecordPath(path), { force: true });
+  else writePrivateFile(claudeTokenRecordPath(path), `${JSON.stringify(Object.fromEntries(kept))}\n`);
+}
+
 /**
- * Put `token` in the slot runs use and write the record beside it. Creates the
- * file (and its folder, 0700) when there is none. The key is never returned,
- * logged or put in an error.
+ * Put `token` in the slot runs use and a record of when it ends beside the
+ * file. Creates the file (and its folder, 0700) when there is none. The record
+ * goes first: a key that then cannot be written leaves the old one as it was.
+ * The key is never returned, logged or put in an error.
  */
 export function saveClaudeToken(path: string, token: string, now: Date = new Date()): ClaudeTokenRecord {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writePrivateFile(path, withActiveSlot(currentText(path), token));
+  const before = currentText(path);
+  const after = withActiveSlot(before, token);
   const record: ClaudeTokenRecord = {
     saved_at: iso(now),
     expires_at: iso(new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000)),
   };
-  writePrivateFile(claudeTokenRecordPath(path), `${JSON.stringify(record)}\n`);
+  writeRecords(path, [before, after], { [tokenFingerprint(token)]: record });
+  writePrivateFile(path, after);
   return record;
 }
 
 /** Empty the slot runs use and remove its record. A file that is not there is fine. */
 export function clearClaudeToken(path: string): void {
-  if (existsSync(path)) writePrivateFile(path, withActiveSlot(currentText(path), ''));
-  rmSync(claudeTokenRecordPath(path), { force: true });
+  if (!existsSync(path)) return;
+  const after = withActiveSlot(currentText(path), '');
+  writePrivateFile(path, after);
+  writeRecords(path, [after]);
 }
 
-/** The record of the key the bridge saved, or null when there is none or it is unreadable. */
+/** The record of the active key, or null when the bridge did not save that key itself. */
 export function readClaudeTokenRecord(path: string): ClaudeTokenRecord | null {
-  try {
-    const parsed = JSON.parse(readFileSync(claudeTokenRecordPath(path), 'utf8')) as Partial<ClaudeTokenRecord>;
-    return typeof parsed.saved_at === 'string' && typeof parsed.expires_at === 'string'
-      ? { saved_at: parsed.saved_at, expires_at: parsed.expires_at }
-      : null;
-  } catch {
-    return null;
-  }
+  const read = readPrivate(path);
+  const token = 'text' in read ? parseClaudeEnv(read.text) : null;
+
+  return token === null ? null : readRecords(path)[tokenFingerprint(token)] ?? null;
 }
 
 function iso(date: Date): string {

@@ -30,7 +30,7 @@ class FakeChild extends EventEmitter {
   kill(signal: string): boolean {
     this.killed.push(signal);
     this.signalCode = signal;
-    setImmediate(() => this.emit('exit', null, signal));
+    setImmediate(() => { this.emit('exit', null, signal); this.emit('close', null, signal); });
     return true;
   }
   printLink(): void {
@@ -41,6 +41,7 @@ class FakeChild extends EventEmitter {
   exit(code: number): void {
     this.exitCode = code;
     this.emit('exit', code, null);
+    this.emit('close', code, null);
   }
 }
 
@@ -51,17 +52,21 @@ let dir: string;
 
 const tick = () => new Promise((r) => setImmediate(r));
 
-function runner(opts: { signedIn?: boolean | null; timeoutMs?: number } = {}): CliAuthRunner {
+function runner(opts: { signedIn?: boolean | null; timeoutMs?: number; answerTimeoutMs?: number; statusMs?: number } = {}): CliAuthRunner {
   return new CliAuthRunner((m) => frames.push(m as unknown as Record<string, unknown>), {
     spawn: () => {
       const child = new FakeChild();
       children.push(child);
       return child as unknown as ChildProcess;
     },
-    status: async () => ({ signed_in: opts.signedIn ?? true, auth_method: 'login' }),
+    status: async () => {
+      if (opts.statusMs) await new Promise((resolve) => setTimeout(resolve, opts.statusMs));
+      return { signed_in: opts.signedIn ?? true, auth_method: 'login' };
+    },
     environmentKey: () => false,
     retireKey: () => undefined,
     timeoutMs: opts.timeoutMs,
+    answerTimeoutMs: opts.answerTimeoutMs,
     onFinished: () => { finished++; },
   });
 }
@@ -84,6 +89,17 @@ describe('parsing', () => {
   it('finds the link on its own line, without colour codes', () => {
     expect(parseAuthorizationUrl(`Opening browser to sign in…\nIf the browser didn't open, visit:\n\u001b[1m${URL}\u001b[0m\nPaste code here if prompted >`)).toBe(URL);
     expect(parseAuthorizationUrl('Opening browser to sign in…')).toBeNull();
+  });
+
+  it('waits for the rest of a link that arrived in part, also inside a terminal hyperlink', () => {
+    expect(parseAuthorizationUrl(`visit:\n${URL}`)).toBeNull();
+    expect(parseAuthorizationUrl(`\u001b]8;id=x1;${URL.slice(0, 50)}`)).toBeNull();
+    expect(parseAuthorizationUrl(`\u001b]8;id=x1;${URL}\u0007${URL}\u001b]8;;\u0007\r\n`)).toBe(URL);
+  });
+
+  it('hands out no other link than the sign-in one', () => {
+    expect(parseAuthorizationUrl('Update available: https://code.claude.com/docs/en/setup\n')).toBeNull();
+    expect(parseAuthorizationUrl(`See https://code.claude.com/docs\n${URL}\n`)).toBe(URL);
   });
 
   it('reads loggedIn from the status answer', () => {
@@ -137,12 +153,41 @@ describe('an attempt', () => {
     expect(frames.at(-1)).toMatchObject({ ok: false, reason: 'failed' });
   });
 
-  it('one attempt at a time: a second start is answered already_running', async () => {
+  it('one attempt at a time: a start replaces an attempt that still waits, which ends cancelled', () => {
     const r = runner();
     r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1' });
     r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a2' });
-    expect(frames).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 'a2', ok: false, reason: 'already_running' }]);
-    expect(children).toHaveLength(1);
+    expect(frames).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 'a1', ok: false, reason: 'cancelled' }]);
+    expect(children[0].killed).toContain('SIGTERM');
+    expect(children).toHaveLength(2);
+    r.stopAll();
+  });
+
+  it('a sign-in being put to use is not replaced, cancelled or timed out: its real result follows', async () => {
+    const r = runner({ timeoutMs: 20, statusMs: 60 });
+    r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1' });
+    children[0].printLink();
+    await tick();
+    r.handle({ type: 'cli_auth_code', provider: 'claude', attempt: 'a1', code: CODE });
+    children[0].exit(0);
+    r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a2' });
+    r.handle({ type: 'cli_auth_cancel', provider: 'claude', attempt: 'a1' });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(frames.filter((f) => f['type'] === 'cli_auth_result')).toEqual([
+      { type: 'cli_auth_result', provider: 'claude', attempt: 'a2', ok: false, reason: 'already_running' },
+      { type: 'cli_auth_result', provider: 'claude', attempt: 'a1', ok: true },
+    ]);
+  });
+
+  it('Claude that never answers the code is stopped as failed', async () => {
+    const r = runner({ answerTimeoutMs: 20 });
+    r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1' });
+    children[0].printLink();
+    await tick();
+    r.handle({ type: 'cli_auth_code', provider: 'claude', attempt: 'a1', code: CODE });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(children[0].killed).toContain('SIGTERM');
+    expect(frames.at(-1)).toMatchObject({ ok: false, reason: 'failed' });
   });
 
   it('another provider is not_supported', () => {
@@ -177,11 +222,11 @@ describe('an attempt', () => {
     expect(frames).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 'old', ok: false, reason: 'expired' }]);
   });
 
-  it('a code of more than one line is refused, not written', async () => {
+  it.each(['abc\nrm -rf', 'abc\u0003', '\u001b[2Jabc'])('a code with a line break or control character is refused, not written', async (code) => {
     const r = runner();
     r.handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1' });
     children[0].printLink();
-    r.handle({ type: 'cli_auth_code', provider: 'claude', attempt: 'a1', code: 'abc\nrm -rf' });
+    r.handle({ type: 'cli_auth_code', provider: 'claude', attempt: 'a1', code });
     await tick();
     expect(children[0].written).toBe('');
     expect(frames.at(-1)).toMatchObject({ ok: false, reason: 'wrong_code' });

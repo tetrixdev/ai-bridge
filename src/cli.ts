@@ -330,20 +330,18 @@ program
     // without a restart); what it yields is said out loud whenever it changes,
     // because a service that silently lost its token answers every question
     // with "Not logged in" and nothing on the machine says why.
-    // Without --claude-env, the file a sign-in for a year from the browser wrote (decision 0030).
-    const claudeTokenPath = opts.claudeEnv || (existsSync(defaultClaudeTokenFile()) ? defaultClaudeTokenFile() : undefined);
-    if (claudeTokenPath) {
-      if (process.env[CLAUDE_TOKEN_KEY]) {
-        log.info('Claude signs in with CLAUDE_CODE_OAUTH_TOKEN from the environment; the token file is not used');
-      }
-      useClaudeTokenFile(claudeTokenPath, (outcome) => {
-        if (outcome.status === 'loaded') log.info(`Claude signs in with the long-lived token "${outcome.name}"`, { file: outcome.path });
-        else if (outcome.status === 'too_open') log.warn(`not using ${outcome.path}: others can read it (mode ${outcome.mode}). chmod 600 it; until then Claude uses its own sign-in, if any`);
-        else if (outcome.status === 'unknown_active') log.warn(`${outcome.path} makes "${outcome.name}" active but has no line for it; Claude uses its own sign-in, if any`);
-        else if (outcome.status === 'no_token') log.info(`${outcome.path} has no token${outcome.name ? ` in slot "${outcome.name}"` : ''}; Claude uses its own sign-in, if any`);
-        else if (outcome.status === 'unreadable') log.warn(`could not read the Claude token file ${outcome.path}: ${outcome.reason}; Claude uses its own sign-in, if any`);
-      });
+    if (process.env[CLAUDE_TOKEN_KEY]) {
+      log.info('Claude signs in with CLAUDE_CODE_OAUTH_TOKEN from the environment; no token file is used');
     }
+    // Without --claude-env, the file a sign-in for a year from the browser writes (decision 0030),
+    // also when that sign-in happens later or through another bridge of this user.
+    useClaudeTokenFile(opts.claudeEnv || defaultClaudeTokenFile(), (outcome) => {
+      if (outcome.status === 'loaded') log.info(`Claude signs in with the long-lived token "${outcome.name}"`, { file: outcome.path });
+      else if (outcome.status === 'too_open') log.warn(`not using ${outcome.path}: others can read it (mode ${outcome.mode}). chmod 600 it; until then Claude uses its own sign-in, if any`);
+      else if (outcome.status === 'unknown_active') log.warn(`${outcome.path} makes "${outcome.name}" active but has no line for it; Claude uses its own sign-in, if any`);
+      else if (outcome.status === 'no_token') log.info(`${outcome.path} has no token${outcome.name ? ` in slot "${outcome.name}"` : ''}; Claude uses its own sign-in, if any`);
+      else if (outcome.status === 'unreadable') log.warn(`could not read the Claude token file ${outcome.path}: ${outcome.reason}; Claude uses its own sign-in, if any`);
+    }, !opts.claudeEnv);
 
     // Validate required options
     const token = opts.token;
@@ -863,16 +861,22 @@ function checkClaudeEnv(raw: string): string {
 
 /**
  * The token file `claude-token` works on: --file, else AI_BRIDGE_CLAUDE_ENV,
- * else the one the installed bridges name, when they all name the same one.
+ * else the one the installed bridges use, when they all use the same one.
  */
 function claudeTokenFile(file: string | undefined): string {
   if (file) return resolve(file);
   if (process.env['AI_BRIDGE_CLAUDE_ENV']) return resolve(process.env['AI_BRIDGE_CLAUDE_ENV']);
-  const named = new Set(listBridges().map((b) => readEnvFile(pathsFor(b.name).env).claudeEnv).filter((p): p is string => !!p));
+  const named = new Set(listBridges().map((b) => tokenFileOfBridge(b.name)).filter((p): p is string => p !== null));
+  if (named.size === 0 && existsSync(defaultClaudeTokenFile())) return defaultClaudeTokenFile();
   if (named.size === 1) return [...named][0]!;
   throw new Error(named.size
-    ? `the installed bridges name different token files (${[...named].join(', ')}); say which with --file`
+    ? `the installed bridges use different token files (${[...named].join(', ')}); say which with --file`
     : 'no token file: say which with --file <path> (or set AI_BRIDGE_CLAUDE_ENV)');
+}
+
+/** The token file an installed bridge reads: the one it names, else the default one when it exists. */
+function tokenFileOfBridge(name: string): string | null {
+  return readEnvFile(pathsFor(name).env).claudeEnv || (existsSync(defaultClaudeTokenFile()) ? defaultClaudeTokenFile() : null);
 }
 
 const claudeTokenCommand = program
@@ -933,7 +937,7 @@ function claudeTokenOverrides(): string[] {
   let bridges: ReturnType<typeof listBridges> = [];
   try { bridges = listBridges(); } catch { /* no installed bridges to ask */ }
   for (const b of bridges) {
-    const file = readEnvFile(pathsFor(b.name).env).claudeEnv;
+    const file = tokenFileOfBridge(b.name);
     if (file) files.set(file, [...(files.get(file) ?? []), `bridge "${b.name}"`]);
   }
   for (const [file, who] of files) {

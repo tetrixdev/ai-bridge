@@ -9,10 +9,10 @@ import { execFileSync } from 'node:child_process';
 /** The command that runs `command` in a pseudo-terminal, or null where the bridge has none. */
 export type PtyCommand = { command: string; args: string[] } | null;
 
-/** A key from `claude setup-token`; the length is kept loose in case it changes. */
-const KEY = /sk-ant-oat01-[A-Za-z0-9_-]{60,200}/;
+/** A key from `claude setup-token`; the length is kept loose in case it changes, but never cut off. */
+const KEY = /sk-ant-oat01-[A-Za-z0-9_-]{60,500}(?![A-Za-z0-9_-])/;
 
-/** Wide, so the key is never wrapped over two lines. */
+/** Wide, so the key is never wrapped over two lines; a terminal that cannot be made so runs nothing. */
 export const PTY_COLUMNS = 1000;
 
 /** Terminal escape codes turned into spaces: Claude's screen moves the cursor between words. */
@@ -38,7 +38,7 @@ export function refusedCode(output: string): boolean {
 /** How to run `claude setup-token` in a pseudo-terminal on `platform`, given whether `script` exists. */
 export function ptyCommandFor(platform: NodeJS.Platform, hasScript: boolean): PtyCommand {
   if (!hasScript) return null;
-  const inner = `stty cols ${PTY_COLUMNS} 2>/dev/null; exec claude setup-token`;
+  const inner = `stty cols ${PTY_COLUMNS} && exec claude setup-token`;
   if (platform === 'linux') return { command: 'script', args: ['-qfec', inner, '/dev/null'] };
   if (platform === 'darwin') return { command: 'script', args: ['-q', '/dev/null', 'sh', '-c', inner] };
 

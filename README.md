@@ -163,7 +163,9 @@ The person opens Claude's link in their own browser and pastes the code back in
 the application; the bridge runs the command in a pseudo-terminal of its own
 (`script`, Linux and macOS) and writes the key into the token file above (the
 `--claude-env` file, else `~/.ai-bridge/claude-token.env`), with a record beside
-it of when it ends. The key never leaves the machine. Signing out from the
+it of when it ends. The key never leaves the machine. A bridge installed without
+`--claude-env` reads that default file whenever it exists, so every bridge of
+this user shares the sign-in; `claude-token list` and `use` find it too. Signing out from the
 application empties that slot and runs `claude auth logout`.
 
 The sign-in made last is the one in use: a normal sign-in from the application
@@ -728,11 +730,16 @@ browser and does every step at Anthropic themselves.
 - The bridge says whether Claude is signed in (`providers[].signed_in` in `hello`, from
   `claude auth status --json`), so the application can show it before anybody sends a message.
 - One attempt at a time; an attempt without a code is stopped after 10 minutes.
+- The bridge follows the application here as it does for a turn: whoever the application lets
+  start a sign-in decides whose account this machine uses, and a sign-out ends it for every
+  bridge of this user.
 - The link and the code are never logged. What Claude stores after the sign-in stays on this
   machine, where Claude keeps it.
 - Nothing to switch on: a bridge with this version announces it (`hello.cli_auth`), and an
   application only offers it to a bridge that does. The frames are in
-  [PROTOCOL.md](PROTOCOL.md#signing-in-the-cli); the reasoning in decision 0029.
+  [PROTOCOL.md](PROTOCOL.md#signing-in-the-cli); the reasoning in decision 0029; what Anthropic
+  allows and forbids, and that it has not approved this, in
+  [Claude: relaying a sign-in](PROTOCOL.md#claude-relaying-a-sign-in).
 
 ## App backends
 
