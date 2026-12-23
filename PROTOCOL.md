@@ -22,6 +22,7 @@ Specification for the WebSocket protocol between `@tetrixdev/ai-bridge` (npm, cl
 - [MCP Apps](#mcp-apps)
 - [Upstream sign-in (OAuth)](#upstream-sign-in-oauth)
 - [Secrets on the machine](#secrets-on-the-machine)
+- [Signing in the CLI](#signing-in-the-cli)
 - [Heartbeat](#heartbeat)
 - [Error Handling](#error-handling)
 - [Provider Reference](#provider-reference)
@@ -321,6 +322,22 @@ This bridge implements [MCP Apps](#mcp-apps): `spec` is the ext-apps revision, `
 ```
 
 This bridge implements [upstream sign-in (OAuth)](#upstream-sign-in-oauth). Absent from a bridge that predates it; a server must not send it `upstream_auth_start`, `upstream_auth_code` or `upstream_auth_forget`.
+
+#### Additive field: `cli_auth`
+
+```json
+{ "type": "hello", "...": "...", "cli_auth": { "revision": 1 } }
+```
+
+This bridge runs the CLI's own sign-in on request and relays its link and code ([Signing in the CLI](#signing-in-the-cli)). Absent from a bridge that predates it: a server must not send it `cli_auth_start`, `cli_auth_code` or `cli_auth_cancel`, and tells the person to sign in on the machine itself.
+
+#### Additive field: `providers[].signed_in`
+
+```json
+{ "type": "hello", "...": "...", "providers": [{ "name": "claude", "...": "...", "signed_in": false }] }
+```
+
+Whether the CLI is signed in: `true`, `false`, or `null` when the bridge cannot tell. Claude only, read from `claude auth status --json` (which exits 1 when nobody is signed in); a long-lived token counts as signed in. Checked at every detection (startup, after each handshake) and after every sign-in attempt; a change is sent as `providers_update`. Absent from a bridge that predates it and for the other CLIs: a server treats that as unknown.
 
 #### Additive field: `space_files`
 
@@ -2814,6 +2831,63 @@ hop should be local or https and kept out of request recorders.
 
 ---
 
+## Signing in the CLI
+
+The CLI's own sign-in, started from the web application by the person whose account it is, and relayed by the bridge: the link out, the code back, the result. The pattern is the one of [upstream sign-in](#upstream-sign-in-oauth). Revision 1 supports Claude only.
+
+The bridge runs `claude auth login` in its own user and with its own configuration. Without a terminal, Claude prints a link and reads the code that the person gets at the end of the sign-in page from standard input. The bridge passes the link to the server and the code to Claude, unchanged (a code contains a `#`). What Claude stores after a sign-in stays on the machine, where Claude keeps it: no credential travels over the connection.
+
+Rules the bridge holds:
+
+- One attempt at a time per bridge. A `cli_auth_start` while one runs is answered `already_running` for the new attempt; the running one is left alone.
+- An attempt without a code is stopped after 10 minutes and answered `expired`.
+- The link and the code are never logged, put in an error or kept after the attempt. A log line names the attempt id and the outcome only.
+- Nothing is retried by itself. Every attempt ends in exactly one `cli_auth_result`.
+- After every attempt the bridge checks the sign-in again and sends `providers_update` when `signed_in` changed.
+
+### Server → Bridge: `cli_auth_start`
+
+```json
+{ "type": "cli_auth_start", "provider": "claude", "attempt": "cla-1f2e3d" }
+```
+
+`attempt` is the server's id for this attempt (1 to 128 characters); every later frame of the attempt carries it. A provider other than `claude` is answered `not_supported`.
+
+### Bridge → Server: `cli_auth_required`
+
+```json
+{ "type": "cli_auth_required", "provider": "claude", "attempt": "cla-1f2e3d",
+  "authorization_url": "https://claude.ai/oauth/authorize?...", "expires_at": "2026-12-15T10:40:00Z" }
+```
+
+The link the CLI printed, for the person to open in their own browser. `expires_at` (ISO 8601 UTC) is when the bridge stops the attempt.
+
+### Server → Bridge: `cli_auth_code`
+
+```json
+{ "type": "cli_auth_code", "provider": "claude", "attempt": "cla-1f2e3d", "code": "..." }
+```
+
+The code the person copied from the sign-in page, written to the CLI's standard input followed by a newline. A code for an attempt that is not running is answered `expired`; a code of more than one line is not written and the attempt ends `wrong_code`. A second code for the same attempt is ignored.
+
+### Bridge → Server: `cli_auth_result`
+
+```json
+{ "type": "cli_auth_result", "provider": "claude", "attempt": "cla-1f2e3d", "ok": false, "reason": "wrong_code" }
+```
+
+`ok: true` when the CLI exited cleanly and its status says it is signed in. Otherwise `reason` is one of `wrong_code` (the CLI refused the code), `expired` (no code within 10 minutes, or a code for an attempt that is gone), `cancelled`, `already_running`, `not_supported` or `failed` (the CLI could not be started, ended without a code, or still reports no sign-in).
+
+### Server → Bridge: `cli_auth_cancel`
+
+```json
+{ "type": "cli_auth_cancel", "provider": "claude", "attempt": "cla-1f2e3d" }
+```
+
+Stops the attempt; answered `cancelled`. A cancel for no running attempt is ignored.
+
+---
+
 ## Heartbeat
 
 Keeps the WebSocket alive and detects dead connections.
@@ -3032,6 +3106,8 @@ Treating the first `result` as terminal is what this replaces, and it was not a 
 | `upstream_auth_required` | An OAuth upstream needs the person to sign in: a link to open |
 | `upstream_auth_result` | Answering an `upstream_auth_code` (or a failed `upstream_auth_start`) |
 | `secret_result` | Answering a `secret_*` frame (never carries a value) |
+| `cli_auth_required` | The CLI's sign-in printed a link for the person to open |
+| `cli_auth_result` | How one sign-in attempt ended; one per attempt |
 | `cancelled` | A turn stopped because the server asked |
 | `local_result` | Answering a `local_call`, run or refused |
 | `error` | Request-level error (non-streaming) |
@@ -3059,6 +3135,7 @@ Treating the first `result` as terminal is what this replaces, and it was not a 
 | `upstream_auth_code` | The sign-in redirect's parameters, passed on |
 | `upstream_auth_forget` | Forget an OAuth upstream's tokens on this bridge |
 | `secret_list` / `secret_put` / `secret_set_end` / `secret_describe` / `secret_remove` | Manage the bridge's secret store on the machine (`hello.machine_secrets`; `secret_set_end` and the end fields from revision 3) |
+| `cli_auth_start` / `cli_auth_code` / `cli_auth_cancel` | Start the CLI's own sign-in, pass the person's code, or stop it (`hello.cli_auth`) |
 
 ---
 
@@ -3091,8 +3168,28 @@ Users are responsible for complying with their AI provider's terms of service. T
 
 **Current policy summary (May 2026):**
 - **Codex**: Most permissive. Apache 2.0 SDK, official MCP support, subscription OAuth works in external tools
-- **Claude**: Users CAN run third-party tools (draws from Agent SDK credit pool). Developers must NOT offer claude.ai login integration
+- **Claude**: Users CAN run third-party tools (draws from Agent SDK credit pool). Signing in: see [Claude: relaying a sign-in](#claude-relaying-a-sign-in)
 - **Gemini**: OAuth piggybacking banned, but API key + headless mode (`gemini -p`) explicitly allowed
+
+### Claude: relaying a sign-in
+
+This replaces the earlier rule "Developers must NOT offer claude.ai login integration".
+
+[Anthropic's rules](https://code.claude.com/docs/en/legal-and-compliance) (read December 2026) say that third-party developers may not offer Claude.ai login into their own applications, may not "collect, store, or intermediate Claude.ai credentials or session tokens", and that "sign-in to a Claude account must complete through Anthropic's own flow". They also say this does not "prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription, including where a platform hosts Claude Code", under the conditions that page sets for hosting it (the binary unmodified, usage billed to the person). The bridge stays with the second case: a person signs in to the Claude Code on a machine, with their own account, and the web application is the window they do it through instead of a terminal.
+
+What happens:
+
+- The bridge runs the unmodified `claude` installed on the machine, with its own sign-in command. Claude makes the link, talks to Anthropic and gets the credential.
+- The person opens Claude's link in their own browser and does every step at Anthropic there.
+- The one-time code Anthropic shows them passes through the web application and the bridge on its way to Claude. It is used once, never logged and not kept.
+
+What must not happen:
+
+- The web application or the bridge asks for, sees or handles the person's password, or automates a step on Anthropic's pages.
+- A credential Claude got from a sign-in leaves the machine: it is in no frame, log line or error.
+- A sign-in is started for somebody else's account, or one account is shared out to other people.
+
+Anthropic has not reviewed or approved this. Passing the one-time code along is this project's reading of those rules, not a permission; who runs a web application on top of the bridge checks the current text for their own situation, and can leave the sign-in out: a server that never sends `cli_auth_start` changes nothing.
 
 ---
 
@@ -3130,6 +3227,8 @@ The protocol version is exchanged during handshake (`hello.version`). The server
 **Web search does not bump the version.** `hello.web_search` and `options.web_search` are additive: an older bridge ignores the option (the turn runs without web search, as before), and an older server ignores the field. A server must not send the option to a bridge without `hello.web_search`.
 
 **Per-turn isolation does not bump the version.** `hello.turn_isolation` and `ai_request.cli_isolation` are additive; a server must not send the field to a bridge that did not advertise `turn_isolation`, since an older one ignores it and runs the turn with the connection's posture.
+
+**Signing in the CLI does not bump the version.** `hello.cli_auth`, `providers[].signed_in` and the `cli_auth_*` frames are additive; their shape is versioned by `hello.cli_auth.revision`, and a server must not send a `cli_auth_*` frame to a bridge without it.
 
 **Machine secrets do not bump the version.** `hello.machine_secrets`, the `secret_*` frames and `secret_result` are additive; their shape is versioned by `hello.machine_secrets.revision`, and a server must not send a `secret_*` frame to a bridge without it.
 

@@ -36,3 +36,4 @@ history. Format: Engram documentation standard v1, section 3.
 | [0026](0026-publish-with-npm-trusted-publishing.md) | Releases publish to npm by trusted publishing, without an npm token | accepted | 2026-12-03 |
 | [0027](0027-codex-on-exec-usage-from-app-server.md) | Codex turns run on `codex exec --json` with the prompt on stdin; only usage asks `codex app-server` | accepted | 2026-12-12 |
 | [0028](0028-claude-code-user-servers-as-upstreams-operator-opt-in.md) | Claude Code's user-scope MCP servers can be offered as upstreams, with the operator's opt-in (`--mcp-from-claude`) | accepted | 2026-12-13 |
+| [0029](0029-relay-the-clis-own-sign-in.md) | Claude's own sign-in may be relayed for the person's own account: link out, code in, nothing else | accepted | 2026-12-15 |

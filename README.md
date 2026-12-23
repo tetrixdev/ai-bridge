@@ -699,6 +699,23 @@ The protocol side is [Secrets on the machine](PROTOCOL.md#secrets-on-the-machine
 why it works this way is [decision 0020](docs/decisions/0020-machine-secrets-built-in-store-operator-opt-in.md),
 and for ends [decision 0023](docs/decisions/0023-secrets-may-end-a-replace-states-its-end.md).
 
+## Signing Claude in from the web application
+
+A web application can start Claude's own sign-in on this machine for the person whose account
+it is, without anybody opening a terminal. The bridge runs `claude auth login` in its own user and
+configuration, hands Claude's link to the application, writes the code the person copied from the
+sign-in page back into Claude, and reports the result. The person opens the link in their own
+browser and does every step at Anthropic themselves.
+
+- The bridge says whether Claude is signed in (`providers[].signed_in` in `hello`, from
+  `claude auth status --json`), so the application can show it before anybody sends a message.
+- One attempt at a time; an attempt without a code is stopped after 10 minutes.
+- The link and the code are never logged. What Claude stores after the sign-in stays on this
+  machine, where Claude keeps it.
+- Nothing to switch on: a bridge with this version announces it (`hello.cli_auth`), and an
+  application only offers it to a bridge that does. The frames are in
+  [PROTOCOL.md](PROTOCOL.md#signing-in-the-cli); the reasoning in decision 0029.
+
 ## App backends
 
 With `--local-tools`, this bridge also runs the backends of Engram apps: code

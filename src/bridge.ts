@@ -18,6 +18,7 @@
 
 import { MCP_APPS_BRIDGE_REVISION, MCP_APPS_SPEC, UpstreamError, UpstreamHub, type SecretRef, type UpstreamConfig } from './mcp/upstream.js';
 import { MCP_UPSTREAM_AUTH_REVISION } from './mcp/oauth.js';
+import { CLI_AUTH_REVISION, CliAuthRunner } from './cliauth/claude.js';
 import { createReadStream, statSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { basename, join } from 'node:path';
@@ -503,6 +504,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   // failure, so a CLI installed or removed mid-life is picked up without a
   // bridge restart. See refreshProviders().
   private providers: ProviderCapability[];
+  private readonly cliAuth: CliAuthRunner;
   private readonly adapters: Map<string, ProviderAdapter>;
   private readonly toolResolver = new ToolResolver();
   private readonly localExecution: LocalExecutionConfig;
@@ -734,6 +736,9 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     this.token = options.token;
     this.onTokenRefreshed = options.onTokenRefreshed;
     this.providers = options.providers;
+    this.cliAuth = new CliAuthRunner((message) => this.send(message), {
+      onFinished: () => void this.refreshProviders(),
+    });
     this.adapters = options.adapters;
     // Absent means off. A server cannot turn this on by sending a field.
     this.localExecution = options.localExecution ?? LOCAL_EXECUTION_OFF;
@@ -1461,6 +1466,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
    */
   async disconnect(): Promise<void> {
     this.isShuttingDown = true;
+    this.cliAuth.stopAll();
     if (this.attachmentSweepTimer !== null) {
       clearInterval(this.attachmentSweepTimer);
       this.attachmentSweepTimer = null;
@@ -1653,6 +1659,11 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       case 'files_move':
       case 'files_purge':
         void this.handleSpaceFiles(message);
+        break;
+      case 'cli_auth_start':
+      case 'cli_auth_code':
+      case 'cli_auth_cancel':
+        this.cliAuth.handle(message);
         break;
       case 'secret_list':
       case 'secret_put':
@@ -2191,6 +2202,8 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       // Upstream sign-in (OAuth) for --mcp-upstreams servers (src/mcp/oauth.ts):
       // welcome.upstream_oauth, upstream_status, upstream_auth_* frames.
       mcp_upstream_auth: { revision: MCP_UPSTREAM_AUTH_REVISION },
+      // The CLI's own sign-in, relayed (src/cliauth/claude.ts): cli_auth_* frames.
+      cli_auth: { revision: CLI_AUTH_REVISION },
       // A space's kept files (spacefiles/store.ts): the revision of those frames.
       space_files: SPACE_FILES_REVISION,
       // App backends reach only their declared hosts (apps/guard.ts, apps/egress.ts).
@@ -2290,7 +2303,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     const signature = (list: ProviderCapability[]): string =>
       list
         .filter((p) => p.available)
-        .map((p) => p.name)
+        .map((p) => `${p.name}:${String(p.signed_in ?? '')}`)
         .sort()
         .join(',');
 
