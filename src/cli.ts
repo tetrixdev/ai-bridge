@@ -937,7 +937,7 @@ export function dropTokenAdvice(file: string): string {
  * environment, or a token file a bridge reads with a filled active token. One
  * line each, for `claude-login` to say plainly. Never a value.
  */
-function claudeTokenOverrides(): string[] {
+export function claudeTokenOverrides(): string[] {
   const lines: string[] = [];
   if (process.env['ANTHROPIC_API_KEY']) lines.push("ANTHROPIC_API_KEY is set in this shell's environment: Claude started from here may use that key, not the sign-in.");
   if (process.env[CLAUDE_TOKEN_KEY]) lines.push(`${CLAUDE_TOKEN_KEY} is set in this shell's environment: Claude started from here uses that token, not the sign-in.`);
@@ -950,6 +950,8 @@ function claudeTokenOverrides(): string[] {
     const file = tokenFileOfBridge(b.name);
     if (file) files.set(file, [...(files.get(file) ?? []), `bridge "${b.name}"`]);
   }
+  const fallback = resolve(defaultClaudeTokenFile());
+  if (!files.has(fallback)) files.set(fallback, ['Bridges without a token file of their own']);
   for (const [file, who] of files) {
     const outcome = loadClaudeToken(file, {});
     if (outcome.status === 'loaded') {

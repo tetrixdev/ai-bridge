@@ -27,7 +27,8 @@ The bridge may run Claude's own sign-in on a server's request and relay it
   into Claude, unchanged, and nothing else.
 - It reports whether Claude is signed in (`providers[].signed_in`, from
   `claude auth status --json`), after every detection, every attempt and every
-  refused turn, and every 30 seconds while nobody is signed in.
+  refused turn, and every 30 seconds while nobody is signed in or once the files
+  of the sign-in changed.
 
 What is allowed: relaying Claude's own link and code for the person's own
 account, started by that person (or by somebody they trust with their machine).

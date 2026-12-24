@@ -63,8 +63,8 @@ error or kept in memory after the attempt.
   until a turn fails. It then remembers the refusal in the record, under the same
   fingerprint, and reports the machine as not signed in until the key is
   replaced, signed out or works again. A refusal of Claude's own sign-in is kept
-  in memory for 15 minutes only: Claude renews that one by itself, and only a
-  turn can make it do so. The end date is ours; the application counts a key past
+  in memory, until Claude's credentials file changes and for 15 minutes at most:
+  Claude renews that one by itself, and only a turn can make it do so. The end date is ours; the application counts a key past
   it as not signed in.
 - A headless `claude -p` run does not need `hasCompletedOnboarding` (checked on
   Claude Code 2.1.352 with a fresh home: it goes straight to the API), so the

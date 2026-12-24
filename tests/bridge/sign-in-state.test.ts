@@ -5,13 +5,13 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
 import { Bridge } from '../../src/bridge.js';
 import { ptyCommand } from '../../src/cliauth/token.js';
-import { claudeSignInChanged, useClaudeTokenFile } from '../../src/providers/claude-token.js';
+import { claudeSignInChanged, saveClaudeToken, useClaudeTokenFile } from '../../src/providers/claude-token.js';
 import { ClaudeAdapter } from '../../src/providers/claude.js';
 import { detectProviders } from '../../src/providers/detector.js';
 import type { ProviderAdapter } from '../../src/providers/base.js';
@@ -20,7 +20,7 @@ const KEY = `sk-ant-oat01-${'Stored_key-0123456'.repeat(5)}`;
 
 /** `auth status` says what Claude Code 2.1.357 says, also of a key Anthropic no longer takes. */
 const CLAUDE = `#!/bin/sh
-cred="$HOME/signed-in"
+cred="$HOME/.claude/.credentials.json"
 case "$1 $2" in
   "--version ") echo "2.1.357 (Claude Code)"; exit 0 ;;
   "auth status")
@@ -29,6 +29,7 @@ case "$1 $2" in
     else echo '{"loggedIn": false, "authMethod": "none"}'; exit 1; fi
     exit 0 ;;
   "auth logout") rm -f "$cred"; exit 0 ;;
+  "auth login") exec sleep 30 ;;
 esac
 case " $* " in *" --help "*) echo "Usage: claude"; exit 0 ;; esac
 cat > /dev/null
@@ -42,7 +43,7 @@ echo '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"t
 echo '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"s-1","usage":{"output_tokens":3}}'
 `;
 
-const TOUCHED = ['HOME', 'PATH', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'AI_BRIDGE_DATA_DIR'];
+const TOUCHED = ['HOME', 'PATH', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'AI_BRIDGE_DATA_DIR'];
 const saved: Record<string, string | undefined> = {};
 let home: string;
 let wss: WebSocketServer;
@@ -93,7 +94,7 @@ afterEach(async () => {
   useClaudeTokenFile(null);
   claudeSignInChanged();
   for (const name of TOUCHED) { if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name]; }
-  for (const name of ['signed-in', 'refuse', 'claude.env', 'claude.env.meta.json']) rmSync(join(home, name), { force: true });
+  for (const name of ['.claude', 'refuse', 'claude.env', 'claude.env.meta.json']) rmSync(join(home, name), { recursive: true, force: true });
 });
 
 async function stop(): Promise<void> {
@@ -129,6 +130,11 @@ async function turn(id: string): Promise<Record<string, unknown>[]> {
   return frames.filter((f) => f['type'] === 'stream' && f['request_id'] === id);
 }
 
+function signInOnTerminal(content = 'first'): void {
+  mkdirSync(join(home, '.claude'), { recursive: true });
+  writeFileSync(join(home, '.claude', '.credentials.json'), content);
+}
+
 function storeKey(): string {
   const file = join(home, 'claude.env');
   writeFileSync(file, `CLAUDE_CODE_OAUTH_TOKEN=${KEY}\n`, { mode: 0o600 });
@@ -144,7 +150,7 @@ describe('what the server hears about the sign-in', () => {
 
   it('a sign-in made in a terminal is reported while the bridge stays connected', async () => {
     expect(claudeIn(await start(50))?.['signed_in']).toBe(false);
-    writeFileSync(join(home, 'signed-in'), '');
+    signInOnTerminal();
 
     expect(claudeIn(await saidSignedIn(true))).toMatchObject({ auth_method: 'login' });
     expect(updates()).toHaveLength(1);
@@ -173,8 +179,57 @@ describe('what the server hears about the sign-in', () => {
     expect(claudeIn(await start())?.['signed_in']).toBe(true);
   }, 40_000);
 
+  it('a refused normal sign-in: a new one made in a terminal is seen at the next look', async () => {
+    signInOnTerminal();
+    expect(claudeIn(await start(200))?.['signed_in']).toBe(true);
+    writeFileSync(join(home, 'refuse'), '');
+    await turn('r1');
+    await saidSignedIn(false);
+    await new Promise((r) => setTimeout(r, 600));
+    expect(updates()).toHaveLength(1);
+
+    rmSync(join(home, 'refuse'));
+    signInOnTerminal('the second sign-in');
+    expect(claudeIn(await saidSignedIn(true))).toMatchObject({ auth_method: 'login' });
+  }, 20_000);
+
+  it('a turn that failed because nobody was signed in does not hide the first sign-in', async () => {
+    writeFileSync(join(home, 'refuse'), '');
+    expect(claudeIn(await start(200))?.['signed_in']).toBe(false);
+    await turn('r1');
+    rmSync(join(home, 'refuse'));
+    signInOnTerminal();
+    expect(claudeIn(await saidSignedIn(true))).toMatchObject({ auth_method: 'login' });
+  }, 20_000);
+
+  it('a renewal and a sign-out by another bridge of this user are seen while this one believes it is signed in', async () => {
+    const file = storeKey();
+    saveClaudeToken(file, KEY, new Date('2026-01-01T00:00:00Z'));
+    expect(claudeIn(await start(50))).toMatchObject({ signed_in: true, auth_expires_at: '2027-01-01T00:00:00Z' });
+    // Past the check that follows every handshake.
+    await new Promise((r) => setTimeout(r, 500));
+
+    saveClaudeToken(file, `${KEY}-renewed`, new Date('2026-06-01T00:00:00Z'));
+    await waitFor((f) => f['type'] === 'providers_update' && claudeIn(f)?.['auth_expires_at'] === '2027-06-01T00:00:00Z', 'the new end date');
+
+    writeFileSync(file, 'CLAUDE_CODE_OAUTH_TOKEN=\n', { mode: 0o600 });
+    await saidSignedIn(false);
+  }, 20_000);
+
+  it('a bridge with a running sign-in is not idle, so an update does not restart it', async () => {
+    await start();
+    expect(bridge!.isIdle()).toBe(true);
+    socket.send(JSON.stringify({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1', method: 'login' }));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(bridge!.isIdle()).toBe(false);
+
+    socket.send(JSON.stringify({ type: 'cli_auth_cancel', provider: 'claude', attempt: 'a1' }));
+    await waitFor((f) => f['type'] === 'cli_auth_result', 'result');
+    await expect.poll(() => bridge!.isIdle()).toBe(true);
+  }, 20_000);
+
   it('a turn that works changes nothing', async () => {
-    writeFileSync(join(home, 'signed-in'), '');
+    signInOnTerminal();
     expect(claudeIn(await start())?.['signed_in']).toBe(true);
     const events = await turn('r1');
     expect(events.filter((f) => f['event'] === 'error')).toEqual([]);

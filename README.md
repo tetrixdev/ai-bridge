@@ -729,12 +729,14 @@ browser and does every step at Anthropic themselves.
 
 - The bridge says whether Claude is signed in (`providers[].signed_in` in `hello`, from
   `claude auth status --json`), so the application can show it before anybody sends a message.
-- It looks again every 30 seconds while nobody is signed in, and after a turn that Claude refused,
-  so a sign-in in a terminal and a key that was revoked are both seen.
-- One attempt at a time; an attempt without a code is stopped after 10 minutes.
+- It looks again after a turn that Claude refused, and every 30 seconds while nobody is signed in or
+  once the files of the sign-in changed, so a sign-in in a terminal, one through another bridge of
+  this user and a key that was revoked are all seen.
+- One attempt at a time; an attempt without a code is stopped after 10 minutes. A self-update waits
+  until it has ended.
 - The bridge follows the application here as it does for a turn: whoever the application lets
   start a sign-in decides whose account this machine uses, and a sign-out ends it for every
-  bridge of this user.
+  bridge of this user, except the key of a bridge with a `--claude-env` file of its own.
 - The link and the code are never logged. What Claude stores after the sign-in stays on this
   machine, where Claude keeps it.
 - Nothing to switch on: a bridge with this version announces it (`hello.cli_auth`), and an

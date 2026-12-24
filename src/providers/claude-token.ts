@@ -226,7 +226,34 @@ export interface ClaudeRunSignIn {
 
 /** Counts the sign-ins and sign-outs made by this bridge. */
 let signInChanges = 0;
-let refusedInMemory: { key: string | null; until: number } | null = null;
+let refusedInMemory: { key: string | null; until: number; credentials: string } | null = null;
+
+/** What changes when somebody replaces a file: never its contents. Empty when it is not there. */
+function stampOf(path: string): string {
+  try {
+    const { mtimeMs, size, ino } = statSync(path);
+    return `${mtimeMs}:${size}:${ino}`;
+  } catch {
+    return '';
+  }
+}
+
+/** Where Claude keeps its own sign-in, except on macOS (the Keychain). */
+function claudeCredentialsStamp(): string {
+  return stampOf(join(process.env['CLAUDE_CONFIG_DIR'] || join(homedir(), '.claude'), '.credentials.json'));
+}
+
+/** Differs once anybody on this machine, in a terminal or through another bridge, signed Claude in or out. */
+export function claudeSignInStamp(): string {
+  const file = configuredFile;
+
+  return [claudeCredentialsStamp(), ...(file === null ? [] : [stampOf(file), stampOf(claudeTokenRecordPath(file))])].join('|');
+}
+
+/** Claude says nobody is signed in, so a refusal of its own sign-in is about one that is gone. */
+export function forgetOwnSignInRefusal(): void {
+  if (refusedInMemory?.key === null) refusedInMemory = null;
+}
 
 export function claudeRunSignIn(env: NodeJS.ProcessEnv): ClaudeRunSignIn {
   const token = env[CLAUDE_TOKEN_KEY];
@@ -243,20 +270,21 @@ export function claudeSignInChanged(): void {
 /**
  * Claude refused the sign-in of `run`. A key from the token file is remembered beside that file,
  * by its fingerprint, until it is replaced or works again. Claude's own sign-in, and a key in the
- * bridge's environment, are remembered in memory for a while. Throws when the file cannot be
+ * bridge's environment, are remembered in memory for a while; the first only as long as Claude's
+ * credentials file stays as it is. Throws when the file cannot be
  * written; the refusal then counts in memory.
  */
 export function noteClaudeSignInRefused(run: ClaudeRunSignIn, now: Date = new Date()): void {
   if (run.change !== signInChanges) return;
   const file = process.env[CLAUDE_TOKEN_KEY] ? null : configuredFile;
   if (run.key === null || file === null) {
-    refusedInMemory = { key: run.key, until: now.getTime() + REFUSAL_MEMORY_MS };
+    refusedInMemory = { key: run.key, until: now.getTime() + REFUSAL_MEMORY_MS, credentials: claudeCredentialsStamp() };
     return;
   }
   try {
     writeRecords(file, [currentText(file)], { [run.key]: { ...readRecords(file)[run.key], refused_at: iso(now) } });
   } catch (err) {
-    refusedInMemory = { key: run.key, until: now.getTime() + REFUSAL_MEMORY_MS };
+    refusedInMemory = { key: run.key, until: now.getTime() + REFUSAL_MEMORY_MS, credentials: claudeCredentialsStamp() };
     throw err;
   }
 }
@@ -275,7 +303,8 @@ export function noteClaudeSignInWorks(run: ClaudeRunSignIn): void {
 export function claudeSignInIsRefused(now: Date = new Date()): boolean {
   const token = currentClaudeToken();
   const key = token === null ? null : tokenFingerprint(token);
-  if (refusedInMemory !== null && refusedInMemory.key === key && now.getTime() < refusedInMemory.until) return true;
+  if (refusedInMemory !== null && refusedInMemory.key === key && now.getTime() < refusedInMemory.until
+    && (key !== null || refusedInMemory.credentials === claudeCredentialsStamp())) return true;
 
   return key !== null && configuredFile !== null && !process.env[CLAUDE_TOKEN_KEY] && readRecords(configuredFile)[key]?.refused_at !== undefined;
 }
@@ -503,20 +532,27 @@ export function checkClaudeTokenFile(path: string): void {
 
 /**
  * Run `change` on the token file and give back how to undo it: the file and its records as they
- * were, unless somebody else changed the file since.
+ * were, unless somebody else changed the file since. A change that fails half way is undone at once.
  */
 export function undoableClaudeTokenChange(path: string, change: () => void): () => void {
   const existed = existsSync(path);
   const before = currentText(path);
   const records = readRecords(path);
-  change();
+  const restore = (): void => {
+    if (!existed) rmSync(path, { force: true });
+    else if (currentText(path) !== before) writePrivateFile(path, before);
+    writeRecords(path, [before], records);
+  };
+  try {
+    change();
+  } catch (err) {
+    try { restore(); } catch { /* the first failure is the one to report */ }
+    throw err;
+  }
   const after = currentText(path);
 
   return () => {
-    if (currentText(path) !== after) return;
-    if (existed) writePrivateFile(path, before);
-    else rmSync(path, { force: true });
-    writeRecords(path, [before], records);
+    if (currentText(path) === after) restore();
   };
 }
 

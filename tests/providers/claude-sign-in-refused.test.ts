@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dropTokenAdvice } from '../../src/cli.js';
+import { claudeTokenOverrides, dropTokenAdvice } from '../../src/cli.js';
 import {
   checkClaudeTokenFile, claudeRunSignIn, claudeSignInChanged, claudeSignInIsRefused, defaultClaudeTokenFile, noteClaudeSignInRefused,
   noteClaudeSignInWorks, parseClaudeEnv, readClaudeTokenRecord, REFUSAL_MEMORY_MS, saveClaudeToken, undoableClaudeTokenChange, useClaudeTokenFile,
@@ -42,9 +42,13 @@ describe('a failed result', () => {
 describe('remembering a refusal', () => {
   let dir: string;
   let path: string;
+  let inherited: string | undefined;
   const runWith = (key?: string) => claudeRunSignIn(key === undefined ? {} : { CLAUDE_CODE_OAUTH_TOKEN: key });
 
   beforeEach(() => {
+    // A key in the environment of whoever runs the tests would win over the file.
+    inherited = process.env['CLAUDE_CODE_OAUTH_TOKEN'];
+    delete process.env['CLAUDE_CODE_OAUTH_TOKEN'];
     dir = mkdtempSync(join(tmpdir(), 'aib-refused-'));
     path = join(dir, 'claude.env');
     claudeSignInChanged();
@@ -52,6 +56,7 @@ describe('remembering a refusal', () => {
   afterEach(() => {
     useClaudeTokenFile(null);
     claudeSignInChanged();
+    if (inherited !== undefined) process.env['CLAUDE_CODE_OAUTH_TOKEN'] = inherited;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -99,6 +104,17 @@ describe('remembering a refusal', () => {
     expect(readFileSync(path, 'utf8')).toContain('# by hand');
   });
 
+  it('a change that fails half way is undone at once', () => {
+    saveClaudeToken(path, OTHER);
+    const before = readFileSync(path, 'utf8');
+    expect(() => undoableClaudeTokenChange(path, () => {
+      saveClaudeToken(path, KEY);
+      throw new Error('disk full');
+    })).toThrow('disk full');
+    expect(readFileSync(path, 'utf8')).toBe(before);
+    expect(readClaudeTokenRecord(path)).not.toBeNull();
+  });
+
   it.skipIf(process.platform === 'win32')('the check beforehand names the file and why, and leaves nothing behind', () => {
     expect(() => checkClaudeTokenFile(path)).not.toThrow();
     writeFileSync(path, `CLAUDE_CODE_OAUTH_TOKEN=${KEY}\n`);
@@ -115,5 +131,24 @@ describe('the advice to stop using a stored key', () => {
     expect(dropTokenAdvice(defaultClaudeTokenFile())).toContain('sign Claude out from the web application');
     expect(dropTokenAdvice(defaultClaudeTokenFile())).not.toContain('--claude-env ""');
     expect(dropTokenAdvice('/etc/bridge/claude.env')).toContain('--claude-env ""');
+  });
+
+  it('claude-login warns about a key in the default file, which every bridge without its own file reads', () => {
+    const saved = { data: process.env['AI_BRIDGE_DATA_DIR'], home: process.env['HOME'] };
+    const dir = mkdtempSync(join(tmpdir(), 'aib-overrides-'));
+    process.env['AI_BRIDGE_DATA_DIR'] = dir;
+    process.env['HOME'] = dir;
+    try {
+      const about = () => claudeTokenOverrides().filter((line) => line.includes(defaultClaudeTokenFile()));
+      expect(about()).toEqual([]);
+      saveClaudeToken(defaultClaudeTokenFile(), KEY);
+      expect(about()).toHaveLength(1);
+      expect(about()[0]).not.toContain('sk-ant');
+    } finally {
+      for (const [name, value] of [['AI_BRIDGE_DATA_DIR', saved.data], ['HOME', saved.home]] as const) {
+        if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

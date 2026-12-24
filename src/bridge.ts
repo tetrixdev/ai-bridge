@@ -20,6 +20,7 @@ import { MCP_APPS_BRIDGE_REVISION, MCP_APPS_SPEC, UpstreamError, UpstreamHub, ty
 import { MCP_UPSTREAM_AUTH_REVISION } from './mcp/oauth.js';
 import { claudeAuthState, CLI_AUTH_REVISION, CliAuthRunner, type ClaudeAuthState } from './cliauth/claude.js';
 import { ptyCommand } from './cliauth/token.js';
+import { claudeSignInStamp } from './providers/claude-token.js';
 import { createReadStream, statSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { basename, join } from 'node:path';
@@ -525,6 +526,8 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   private advertisedProviders = '';
   private claudeRecheckTimer: ReturnType<typeof setInterval> | null = null;
   private readonly claudeRecheckMs: number;
+  /** The sign-in files as they were at the last look at Claude's sign-in. */
+  private claudeStamp = claudeSignInStamp();
   private readonly adapters: Map<string, ProviderAdapter>;
   private readonly toolResolver = new ToolResolver();
   private readonly localExecution: LocalExecutionConfig;
@@ -1486,12 +1489,16 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     this.secretSweepTimer.unref();
   }
 
-  /** While the server believes Claude is not signed in, see whether that is still so. Once per process. */
+  /**
+   * See whether what the server believes of Claude's sign-in is still so: while that is "not signed in",
+   * and once its files changed (a terminal, another bridge of this user). Once per process.
+   */
   private startClaudeRechecks(): void {
     if (this.claudeRecheckTimer !== null) return;
     this.claudeRecheckTimer = setInterval(() => {
       const claude = this.providers.find((p) => p.name === 'claude');
-      if (claude?.signed_in !== false || !this.canWriteStream() || this.cliAuth.running() || this.claudeChecksRunning > 0) return;
+      if (!claude?.available || (claude.signed_in !== false && claudeSignInStamp() === this.claudeStamp)) return;
+      if (!this.canWriteStream() || this.cliAuth.running() || this.claudeChecksRunning > 0) return;
       void this.recheckClaude();
     }, this.claudeRecheckMs);
     this.claudeRecheckTimer.unref();
@@ -1551,7 +1558,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   /**
    * Nothing is in progress: no turn (a sub-agent runs inside one), no turn
    * still stopping, no upload arriving, no file going out either way, no app
-   * call. What self-update waits for before it restarts the bridge.
+   * call, no sign-in. What self-update waits for before it restarts the bridge.
    */
   isIdle(): boolean {
     return this.activeRequests.size === 0
@@ -1561,6 +1568,8 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       && this.fileReads.size === 0
       && this.transfers.size === 0
       && this.appSupervisor.inFlight() === 0
+      // The person is at the sign-in page: a restart would lose the attempt.
+      && !this.cliAuth.running()
       // Frames the server has not confirmed yet would be lost with a restart.
       && !this.outbox.hasUnconfirmed();
   }
@@ -2364,9 +2373,12 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   private async recheckClaude(): Promise<void> {
     const check = ++this.claudeCheck;
     this.claudeChecksRunning++;
+    const stamp = claudeSignInStamp();
     const state = await claudeAuthState();
     this.claudeChecksRunning--;
-    if (check === this.claudeCheck && state.signed_in !== null) this.applyClaudeAuth(state);
+    if (check !== this.claudeCheck || state.signed_in === null) return;
+    this.claudeStamp = stamp;
+    this.applyClaudeAuth(state);
   }
 
   private applyClaudeAuth(state: ClaudeAuthState): void {

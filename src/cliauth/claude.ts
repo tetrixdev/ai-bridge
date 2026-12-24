@@ -21,7 +21,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import type { BridgeToServerMessage } from '../protocol/types.js';
 import {
   applyClaudeToken, checkClaudeTokenFile, claudeSignInChanged, claudeSignInIsRefused, clearClaudeToken, configuredClaudeTokenFile,
-  defaultClaudeTokenFile, loadClaudeToken, readClaudeTokenRecord, saveClaudeToken, undoableClaudeTokenChange, useClaudeTokenFile,
+  defaultClaudeTokenFile, forgetOwnSignInRefusal, loadClaudeToken, readClaudeTokenRecord, saveClaudeToken, undoableClaudeTokenChange, useClaudeTokenFile,
 } from '../providers/claude-token.js';
 import { stripCredentials } from '../providers/env.js';
 import { createLogger } from '../utils/logger.js';
@@ -181,6 +181,7 @@ export function claudeAuthState(storedKey = true, timeoutMs = 10_000): Promise<C
     execFile('claude', ['auth', 'status', '--json'], { timeout: timeoutMs, env: claudeEnv(storedKey) }, (_err, stdout) => {
       const text = String(stdout ?? '');
       const signedIn = signedInFromStatus(text);
+      if (storedKey && signedIn === false) forgetOwnSignInRefusal();
       // `auth status` does not ask Anthropic, so it calls a refused sign-in signed in.
       if (storedKey && signedIn === true && claudeSignInIsRefused()) {
         resolve({ signed_in: false, auth_method: null, auth_expires_at: null });
