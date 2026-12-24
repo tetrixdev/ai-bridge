@@ -12,7 +12,7 @@
 
 import { readUpstreamConfig } from './mcp/upstream.js';
 import { claudeConfigPath, withClaudeServers } from './mcp/claude-import.js';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +31,7 @@ import { buildAllowedRoots, type AllowedRoot } from './workspace/allowlist.js';
 import { resolveApiOrigin } from './attachments/origin.js';
 import { enrol, type EngramConfig } from './local/engram.js';
 import { listClaudeLogins, runningClaudeProcesses, saveClaudeLogin, useClaudeLogin } from './providers/claude-login.js';
-import { CLAUDE_TOKEN_KEY, listClaudeTokens, loadClaudeToken, useClaudeToken, useClaudeTokenFile } from './providers/claude-token.js';
+import { CLAUDE_TOKEN_KEY, defaultClaudeTokenFile, listClaudeTokens, loadClaudeToken, useClaudeToken, useClaudeTokenFile } from './providers/claude-token.js';
 import { registerSecretCommands } from './secrets/cli.js';
 import { defaultSecretsDir } from './secrets/store.js';
 import { installBridge, listBridges, pathsFor, readEnvFile, uninstallBridge } from './service/index.js';
@@ -330,19 +330,18 @@ program
     // without a restart); what it yields is said out loud whenever it changes,
     // because a service that silently lost its token answers every question
     // with "Not logged in" and nothing on the machine says why.
-    if (opts.claudeEnv) {
-      if (process.env[CLAUDE_TOKEN_KEY]) {
-        log.info('Claude signs in with CLAUDE_CODE_OAUTH_TOKEN from the environment; --claude-env not read');
-      } else {
-        useClaudeTokenFile(opts.claudeEnv, (outcome) => {
-          if (outcome.status === 'loaded') log.info(`Claude signs in with the long-lived token "${outcome.name}"`, { file: outcome.path });
-          else if (outcome.status === 'too_open') log.warn(`not using ${outcome.path}: others can read it (mode ${outcome.mode}). chmod 600 it; until then Claude uses its own sign-in, if any`);
-          else if (outcome.status === 'unknown_active') log.warn(`${outcome.path} makes "${outcome.name}" active but has no line for it; Claude uses its own sign-in, if any`);
-          else if (outcome.status === 'no_token') log.info(`${outcome.path} has no token${outcome.name ? ` in slot "${outcome.name}"` : ''}; Claude uses its own sign-in, if any`);
-          else if (outcome.status === 'unreadable') log.warn(`could not read the Claude token file ${outcome.path}: ${outcome.reason}; Claude uses its own sign-in, if any`);
-        });
-      }
+    if (process.env[CLAUDE_TOKEN_KEY]) {
+      log.info('Claude signs in with CLAUDE_CODE_OAUTH_TOKEN from the environment; no token file is used');
     }
+    // Without --claude-env, the file a sign-in for a year from the browser writes (decision 0030),
+    // also when that sign-in happens later or through another bridge of this user.
+    useClaudeTokenFile(opts.claudeEnv || defaultClaudeTokenFile(), (outcome) => {
+      if (outcome.status === 'loaded') log.info(`Claude signs in with the long-lived token "${outcome.name}"`, { file: outcome.path });
+      else if (outcome.status === 'too_open') log.warn(`not using ${outcome.path}: others can read it (mode ${outcome.mode}). chmod 600 it; until then Claude uses its own sign-in, if any`);
+      else if (outcome.status === 'unknown_active') log.warn(`${outcome.path} makes "${outcome.name}" active but has no line for it; Claude uses its own sign-in, if any`);
+      else if (outcome.status === 'no_token') log.info(`${outcome.path} has no token${outcome.name ? ` in slot "${outcome.name}"` : ''}; Claude uses its own sign-in, if any`);
+      else if (outcome.status === 'unreadable') log.warn(`could not read the Claude token file ${outcome.path}: ${outcome.reason}; Claude uses its own sign-in, if any`);
+    }, !opts.claudeEnv);
 
     // Validate required options
     const token = opts.token;
@@ -759,7 +758,7 @@ const installCommand = program
   .option('--allow-native', 'Pass --allow-native to the service (see the main options)', false)
   .option('--local-tools', 'Pass --local-tools to the service (see the main options)', false)
   .option('--engram <url>', 'Engram\'s address (https://...), recorded as ENGRAM_URL so the service enrols this machine for vault secrets. Needs --local-tools.')
-  .option('--claude-env <file>', 'A 0600 file holding CLAUDE_CODE_OAUTH_TOKEN=<token> (from `claude setup-token`) for the service to sign Claude in with. Kept on a reinstall that does not name it; pass "" to drop it.')
+  .option('--claude-env <file>', 'A 0600 file holding CLAUDE_CODE_OAUTH_TOKEN=<token> (from `claude setup-token`) for the service to sign Claude in with. Kept on a reinstall that does not name it; pass "" to drop it: the service then reads ~/.ai-bridge/claude-token.env, where a sign-in for a year from the web application goes, when that exists.')
   .option('--no-self-update', 'Do not follow the version the server asks for; stay on the installed one until you change AI_BRIDGE_VERSION by hand')
   .option('--allow-web-search', 'Pass --allow-web-search to the service (see the main options)', false)
   .option('--machine-secrets', 'Record AI_BRIDGE_MACHINE_SECRETS=1 for the service, so the server may manage the secret store on this machine (see the main options). Given again on every install, or machine secrets are off.', false)
@@ -862,16 +861,22 @@ function checkClaudeEnv(raw: string): string {
 
 /**
  * The token file `claude-token` works on: --file, else AI_BRIDGE_CLAUDE_ENV,
- * else the one the installed bridges name, when they all name the same one.
+ * else the one the installed bridges use, when they all use the same one.
  */
 function claudeTokenFile(file: string | undefined): string {
   if (file) return resolve(file);
   if (process.env['AI_BRIDGE_CLAUDE_ENV']) return resolve(process.env['AI_BRIDGE_CLAUDE_ENV']);
-  const named = new Set(listBridges().map((b) => readEnvFile(pathsFor(b.name).env).claudeEnv).filter((p): p is string => !!p));
+  const named = new Set(listBridges().map((b) => tokenFileOfBridge(b.name)).filter((p): p is string => p !== null));
+  if (named.size === 0 && existsSync(defaultClaudeTokenFile())) return defaultClaudeTokenFile();
   if (named.size === 1) return [...named][0]!;
   throw new Error(named.size
-    ? `the installed bridges name different token files (${[...named].join(', ')}); say which with --file`
+    ? `the installed bridges use different token files (${[...named].join(', ')}); say which with --file`
     : 'no token file: say which with --file <path> (or set AI_BRIDGE_CLAUDE_ENV)');
+}
+
+/** The token file an installed bridge reads: the one it names, else the default one when it exists. */
+function tokenFileOfBridge(name: string): string | null {
+  return readEnvFile(pathsFor(name).env).claudeEnv || (existsSync(defaultClaudeTokenFile()) ? defaultClaudeTokenFile() : null);
 }
 
 const claudeTokenCommand = program
@@ -917,12 +922,22 @@ claudeTokenCommand
     }
   });
 
+/** How to stop using the token of `file`. The default file is read whenever it exists, so it cannot be dropped. */
+export function dropTokenAdvice(file: string): string {
+  const emptySlot = `make an empty slot active there (add the line \`${CLAUDE_TOKEN_KEY}_NONE=\`, then \`ai-bridge claude-token use none --file ${file}\`)`;
+  const fallback = defaultClaudeTokenFile();
+
+  return resolve(file) === resolve(fallback)
+    ? `To use the sign-in instead, sign Claude out from the web application, which removes this token and Claude's own sign-in, and sign in again; or ${emptySlot}.`
+    : `To use the sign-in instead, ${emptySlot}, or drop the file (\`install --claude-env ""\`; the bridge then reads ${fallback} when that exists).`;
+}
+
 /**
  * Where a long-lived token would override the CLI's own sign-in: this shell's
  * environment, or a token file a bridge reads with a filled active token. One
  * line each, for `claude-login` to say plainly. Never a value.
  */
-function claudeTokenOverrides(): string[] {
+export function claudeTokenOverrides(): string[] {
   const lines: string[] = [];
   if (process.env['ANTHROPIC_API_KEY']) lines.push("ANTHROPIC_API_KEY is set in this shell's environment: Claude started from here may use that key, not the sign-in.");
   if (process.env[CLAUDE_TOKEN_KEY]) lines.push(`${CLAUDE_TOKEN_KEY} is set in this shell's environment: Claude started from here uses that token, not the sign-in.`);
@@ -932,13 +947,15 @@ function claudeTokenOverrides(): string[] {
   let bridges: ReturnType<typeof listBridges> = [];
   try { bridges = listBridges(); } catch { /* no installed bridges to ask */ }
   for (const b of bridges) {
-    const file = readEnvFile(pathsFor(b.name).env).claudeEnv;
+    const file = tokenFileOfBridge(b.name);
     if (file) files.set(file, [...(files.get(file) ?? []), `bridge "${b.name}"`]);
   }
+  const fallback = resolve(defaultClaudeTokenFile());
+  if (!files.has(fallback)) files.set(fallback, ['Bridges without a token file of their own']);
   for (const [file, who] of files) {
     const outcome = loadClaudeToken(file, {});
     if (outcome.status === 'loaded') {
-      lines.push(`${who.join(', ')}: Claude runs and usage use the long-lived token "${outcome.name}" from ${file}, which overrides this sign-in. To use the sign-in instead, make an empty slot active there (\`ai-bridge claude-token use <name> --file ${file}\`) or drop the file (\`install --claude-env ""\`).`);
+      lines.push(`${who.join(', ')}: Claude runs and usage use the long-lived token "${outcome.name}" from ${file}, which overrides this sign-in. ${dropTokenAdvice(file)}`);
     }
   }
   return lines;

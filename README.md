@@ -156,6 +156,26 @@ Claude uses its own sign-in, so you can set up the file before you have tokens.
 Usage figures follow the token in use; if Anthropic will not report usage for a
 long-lived token, the bridge reports none rather than another account's.
 
+**Signing in for a year from the web application.** A server that speaks
+`cli_auth` revision 2 can ask the bridge to run `claude setup-token` for the
+person whose machine it is (PROTOCOL.md, "Signing in the CLI"; decision 0030).
+The person opens Claude's link in their own browser and pastes the code back in
+the application; the bridge runs the command in a pseudo-terminal of its own
+(`script`, Linux and macOS) and writes the key into the token file above (the
+`--claude-env` file, else `~/.ai-bridge/claude-token.env`), with a record beside
+it of when it ends, and of whether Claude has refused it since. The key never leaves the machine. A bridge installed without
+`--claude-env` reads that default file whenever it exists, so every bridge of
+this user shares the sign-in; `claude-token list` and `use` find it too. Signing out from the
+application empties that slot and runs `claude auth logout`.
+
+The sign-in made last is the one in use: a normal sign-in from the application
+empties the active slot, once Claude confirms it is signed in without the key
+(other named tokens stay, and `claude-token use` still switches to them). A key
+in the bridge's own environment (`CLAUDE_CODE_OAUTH_TOKEN`,
+`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`) wins over both and cannot be
+removed from the application: it is told so (`environment_key`) and nothing is
+started. Remove it where you set it and restart the bridge.
+
 **Two Claude accounts on the CLI's own sign-in.** Where Claude is signed in
 interactively (`~/.claude/.credentials.json`) rather than by token, keep one
 profile per account and swap the sign-in:
@@ -698,6 +718,32 @@ aib secret run ci-token --env GH_TOKEN -- gh repo list
 The protocol side is [Secrets on the machine](PROTOCOL.md#secrets-on-the-machine);
 why it works this way is [decision 0020](docs/decisions/0020-machine-secrets-built-in-store-operator-opt-in.md),
 and for ends [decision 0023](docs/decisions/0023-secrets-may-end-a-replace-states-its-end.md).
+
+## Signing Claude in from the web application
+
+A web application can start Claude's own sign-in on this machine for the person whose account
+it is, without anybody opening a terminal. The bridge runs `claude auth login` in its own user and
+configuration, hands Claude's link to the application, writes the code the person copied from the
+sign-in page back into Claude, and reports the result. The person opens the link in their own
+browser and does every step at Anthropic themselves.
+
+- The bridge says whether Claude is signed in (`providers[].signed_in` in `hello`, from
+  `claude auth status --json`), so the application can show it before anybody sends a message.
+- It looks again after a turn that Claude refused, and every 30 seconds while nobody is signed in or
+  once the files of the sign-in changed, so a sign-in in a terminal, one through another bridge of
+  this user and a key that was revoked are all seen.
+- One attempt at a time; an attempt without a code is stopped after 10 minutes. A self-update waits
+  until it has ended.
+- The bridge follows the application here as it does for a turn: whoever the application lets
+  start a sign-in decides whose account this machine uses, and a sign-out ends it for every
+  bridge of this user, except the key of a bridge with a `--claude-env` file of its own.
+- The link and the code are never logged. What Claude stores after the sign-in stays on this
+  machine, where Claude keeps it.
+- Nothing to switch on: a bridge with this version announces it (`hello.cli_auth`), and an
+  application only offers it to a bridge that does. The frames are in
+  [PROTOCOL.md](PROTOCOL.md#signing-in-the-cli); the reasoning in decision 0029; what Anthropic
+  allows and forbids, and that it has not approved this, in
+  [Claude: relaying a sign-in](PROTOCOL.md#claude-relaying-a-sign-in).
 
 ## App backends
 
