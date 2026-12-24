@@ -736,6 +736,9 @@ export function appendStderr(buffer: string, chunk: string): string {
   return buffer;
 }
 
+/** How the error of a turn starts when the CLI's sign-in is the cause; servers recognise it. */
+export const AUTHENTICATION_REQUIRED = 'Authentication required';
+
 /**
  * Produce a user-friendly error message from raw CLI stderr output.
  *
@@ -774,7 +777,7 @@ export function formatStderrMessage(provider: string, stderr: string, exitCode: 
   ) {
     // Codex uses `codex login`; Claude and Gemini use `<provider> auth login`.
     const authCmd = provider === 'codex' ? `${provider} login` : `${provider} auth login`;
-    return `Authentication required — run \`${authCmd}\` to re-authenticate.`;
+    return `${AUTHENTICATION_REQUIRED} — run \`${authCmd}\` to re-authenticate.`;
   }
 
   // Rate limit patterns

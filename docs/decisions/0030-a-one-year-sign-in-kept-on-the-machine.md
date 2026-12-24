@@ -34,7 +34,7 @@ frames):
   (saved + 365 days, our own count: Claude does not report the end), under a
   one-way fingerprint of that key, so it never speaks for another one.
 - It replaces an earlier key only after the new one was caught whole, from a
-  command that ended cleanly or stayed open after printing it, so a failed renewal leaves the old key working.
+  command that ended cleanly or stayed open after printing it, so a failed renewal leaves the old key working. When Claude then reports that it is not signed in with the new key, the file is put back as it was; a status that gives no answer is asked again and never read as a refusal. Whether the file can be written is checked before the person starts (`save_failed`).
 - The sign-in made last is the one in use. A key wins over Claude's own sign-in
   (checked on Claude Code 2.1.357: with both, `claude auth status` reports the
   key), so a normal sign-in empties the active slot of the token file, after
@@ -60,7 +60,11 @@ error or kept in memory after the attempt.
   application signs in the others on the same machine too.
 - `claude auth status` does not check a key against Claude (a made-up key reads
   `loggedIn: true`), so the bridge cannot tell a revoked key from a good one
-  until a turn fails. The end date is ours; the application counts a key past
+  until a turn fails. It then remembers the refusal in the record, under the same
+  fingerprint, and reports the machine as not signed in until the key is
+  replaced, signed out or works again. A refusal of Claude's own sign-in is kept
+  in memory for 15 minutes only: Claude renews that one by itself, and only a
+  turn can make it do so. The end date is ours; the application counts a key past
   it as not signed in.
 - A headless `claude -p` run does not need `hasCompletedOnboarding` (checked on
   Claude Code 2.1.352 with a fresh home: it goes straight to the API), so the

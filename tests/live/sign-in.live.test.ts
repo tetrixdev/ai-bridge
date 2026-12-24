@@ -21,7 +21,7 @@ describe.skipIf(process.env['AIB_LIVE'] !== '1')('the real sign-in commands', ()
           frames.push(m as unknown as Record<string, unknown>);
           if (m.type === 'cli_auth_required') setTimeout(() => runner.code('claude', 'live', `${'A'.repeat(43)}#${'B'.repeat(43)}`), 1500);
           if (m.type === 'cli_auth_result') resolve();
-        }, { saveKey: () => { saved++; }, status: async () => ({ signed_in: false, auth_method: null }), environmentKey: () => false, timeoutMs: 90_000 });
+        }, { saveKey: () => { saved++; return () => undefined; }, status: async () => ({ signed_in: false, auth_method: null }), environmentKey: () => false, timeoutMs: 90_000 });
         runner.start('claude', 'live', method);
       });
       await done;

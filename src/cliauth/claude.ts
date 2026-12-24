@@ -12,15 +12,16 @@
  * signs Claude out. The key never leaves this file's attempt, and is gone when the attempt ends.
  *
  * A stored key wins over Claude's own sign-in, so a normal sign-in empties it, and only once Claude
- * says it is signed in without it: a sign-in that fails leaves the machine as it was. A key in the
- * bridge's own environment cannot be removed from here and is answered `environment_key`.
+ * says it is signed in without it. Either change of the key is undone when Claude then says it is not
+ * signed in: a sign-in that fails leaves the machine as it was. A key in the bridge's own environment
+ * cannot be removed from here and is answered `environment_key`.
  */
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import type { BridgeToServerMessage } from '../protocol/types.js';
 import {
-  applyClaudeToken, clearClaudeToken, configuredClaudeTokenFile, defaultClaudeTokenFile, readClaudeTokenRecord,
-  saveClaudeToken, useClaudeTokenFile,
+  applyClaudeToken, checkClaudeTokenFile, claudeSignInChanged, claudeSignInIsRefused, clearClaudeToken, configuredClaudeTokenFile,
+  defaultClaudeTokenFile, loadClaudeToken, readClaudeTokenRecord, saveClaudeToken, undoableClaudeTokenChange, useClaudeTokenFile,
 } from '../providers/claude-token.js';
 import { stripCredentials } from '../providers/env.js';
 import { createLogger } from '../utils/logger.js';
@@ -43,13 +44,17 @@ export const CLI_AUTH_ANSWER_TIMEOUT_MS = 90 * 1000;
 /** How long the output must be quiet after a key before the key counts, when Claude does not exit. */
 export const CLI_AUTH_KEY_SETTLE_MS = 3000;
 
+/** How often Claude is asked how it is signed in when it gives no answer, and the wait in between. */
+const STATUS_TRIES = 3;
+const STATUS_RETRY_MS = 1000;
+
 /** How long after its exit the command's last output may still arrive, when something keeps its pipes open. */
 const DRAIN_MS = 1000;
 
 /** The providers whose sign-in this bridge can run. */
 export const CLI_AUTH_PROVIDERS = ['claude'] as const;
 
-export type CliAuthReason = 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'environment_key' | 'failed';
+export type CliAuthReason = 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'environment_key' | 'save_failed' | 'failed';
 
 /** `login`: Claude's own sign-in. `token`: the sign-in for a year, a key in the bridge's file. */
 export type CliAuthMethod = 'login' | 'token';
@@ -66,7 +71,8 @@ const MAX_CODE = 4096;
 const MAX_ATTEMPT = 128;
 
 type Spawn = (command: string, args: string[], method: CliAuthMethod) => ChildProcess;
-type Status = (storedKey: boolean) => Promise<Pick<ClaudeAuthState, 'signed_in' | 'auth_method'>>;
+type Status = (storedKey: boolean) => Promise<Omit<ClaudeAuthState, 'auth_expires_at'> & Partial<ClaudeAuthState>>;
+type Undo = () => void;
 
 interface Attempt {
   provider: string;
@@ -97,14 +103,22 @@ export interface CliAuthOptions {
   enterDelayMs?: number;
   answerTimeoutMs?: number;
   keySettleMs?: number;
-  /** Called after every attempt that ran, so the bridge can report the new state. */
-  onFinished?: () => void;
+  statusRetryMs?: number;
+  /**
+   * Called for every attempt that ran, so the bridge can report how Claude is signed in now. With
+   * the state, before the result is sent, when the attempt touched the sign-in; else after it.
+   */
+  onFinished?: (state?: ClaudeAuthState) => void;
   /** The pseudo-terminal for `method: "token"`; default detected on this machine. */
   pty?: () => PtyCommand;
-  /** Where a caught key goes; default the bridge's token file (decision 0030). */
-  saveKey?: (key: string) => void;
-  /** Empties the stored key, once a normal sign-in is confirmed without it. */
-  retireKey?: () => void;
+  /** Throws when what `method` does to the stored key cannot be written; asked before anything starts. */
+  checkKeyFile?: (method: CliAuthMethod) => void;
+  /** Whether runs get a key from the token file. */
+  hasKey?: () => boolean;
+  /** Where a caught key goes; default the bridge's token file (decision 0030). Gives back how to undo it. */
+  saveKey?: (key: string) => Undo;
+  /** Empties the stored key, once a normal sign-in is confirmed without it. Gives back how to undo it. */
+  retireKey?: () => Undo;
   /** Signs Claude out: the key and Claude's own sign-in. */
   signOut?: () => Promise<void>;
 }
@@ -154,15 +168,26 @@ function claudeEnv(storedKey: boolean): NodeJS.ProcessEnv {
   return env;
 }
 
-/** How Claude on this machine is signed in; without `storedKey`, its own sign-in only. */
+/** When the stored key ends, if the bridge saved it itself. */
+function storedKeyExpiry(): string | null {
+  const file = configuredClaudeTokenFile();
+
+  return file !== null && !process.env['CLAUDE_CODE_OAUTH_TOKEN'] ? readClaudeTokenRecord(file)?.expires_at ?? null : null;
+}
+
+/** How Claude on this machine is signed in; without `storedKey`, what Claude says of its own sign-in only. */
 export function claudeAuthState(storedKey = true, timeoutMs = 10_000): Promise<ClaudeAuthState> {
   return new Promise((resolve) => {
     execFile('claude', ['auth', 'status', '--json'], { timeout: timeoutMs, env: claudeEnv(storedKey) }, (_err, stdout) => {
       const text = String(stdout ?? '');
+      const signedIn = signedInFromStatus(text);
+      // `auth status` does not ask Anthropic, so it calls a refused sign-in signed in.
+      if (storedKey && signedIn === true && claudeSignInIsRefused()) {
+        resolve({ signed_in: false, auth_method: null, auth_expires_at: null });
+        return;
+      }
       const method = authMethodFromStatus(text);
-      const file = configuredClaudeTokenFile();
-      const record = method === 'token' && file !== null && !process.env['CLAUDE_CODE_OAUTH_TOKEN'] ? readClaudeTokenRecord(file) : null;
-      resolve({ signed_in: signedInFromStatus(text), auth_method: method, auth_expires_at: record?.expires_at ?? null });
+      resolve({ signed_in: signedIn, auth_method: method, auth_expires_at: method === 'token' ? storedKeyExpiry() : null });
     });
   });
 }
@@ -175,23 +200,41 @@ const defaultSpawn: Spawn = (command, args, method) => spawn(command, args, {
     : { ...stripCredentials({ ...process.env }), NO_COLOR: '1' },
 });
 
-/** Write a caught key into the token file runs read, and read that file from now on. */
-function defaultSaveKey(key: string): void {
-  const configured = configuredClaudeTokenFile();
-  const path = configured ?? defaultClaudeTokenFile();
-  saveClaudeToken(path, key);
-  if (configured === null) useClaudeTokenFile(path);
+const keyFile = (): string => configuredClaudeTokenFile() ?? defaultClaudeTokenFile();
+
+/** Whether runs get a key from the token file; one they cannot use does not stand in the way. */
+const hasStoredKey = (): boolean => loadClaudeToken(keyFile(), {}).status === 'loaded';
+
+function defaultCheckKeyFile(method: CliAuthMethod): void {
+  if (method === 'token' || hasStoredKey()) checkClaudeTokenFile(keyFile());
 }
 
-function defaultRetireKey(): void {
-  clearClaudeToken(configuredClaudeTokenFile() ?? defaultClaudeTokenFile());
+/** Write a caught key into the token file runs read, and read that file from now on. */
+function defaultSaveKey(key: string): Undo {
+  const path = keyFile();
+  const undo = undoableClaudeTokenChange(path, () => { saveClaudeToken(path, key); });
+  if (configuredClaudeTokenFile() === null) useClaudeTokenFile(path);
+
+  return undo;
+}
+
+function defaultRetireKey(): Undo {
+  if (!hasStoredKey()) return () => undefined;
+  const path = keyFile();
+
+  return undoableClaudeTokenChange(path, () => { clearClaudeToken(path); });
+}
+
+/** Why something failed, for the log: a path or a permission, and never a key. */
+function reasonOf(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).replace(/sk-ant-[\w-]+/g, '[key]');
 }
 
 /** Empty the key of the token file and end Claude's own sign-in. */
 async function defaultSignOut(): Promise<void> {
   let failure: unknown;
   try {
-    defaultRetireKey();
+    clearClaudeToken(keyFile());
   } catch (err) {
     failure = err;
   }
@@ -278,6 +321,14 @@ export class CliAuthRunner {
         return;
       }
       ({ command, args } = pty);
+    }
+
+    try {
+      (this.options.checkKeyFile ?? defaultCheckKeyFile)(method);
+    } catch (err) {
+      log.warn('Sign-in refused: the token file cannot be changed, so the machine could not keep it', { provider, attempt, error: reasonOf(err) });
+      this.result(provider, attempt, false, 'save_failed');
+      return;
     }
 
     // The server keeps one attempt itself, so a start while one waits here means it lost that one (a restart).
@@ -390,21 +441,23 @@ export class CliAuthRunner {
     }
     this.signingOut = true;
     log.info('Sign-out started', { provider, attempt });
+    let failed = false;
     try {
       if (this.current !== null && !this.current.finished) {
         this.stop(this.current, 'cancelled');
         await ended(this.current.child);
       }
       await (this.options.signOut ?? defaultSignOut)();
-      const ok = !this.environmentKey() && (await this.status(true)).signed_in === false;
-      this.result(provider, attempt, ok, ok ? undefined : this.environmentKey() ? 'environment_key' : 'failed', 'Sign-out result');
     } catch (err) {
-      log.warn('Sign-out failed', { provider, attempt, error: err instanceof Error ? err.name : 'Error' });
-      this.result(provider, attempt, false, 'failed', 'Sign-out result');
-    } finally {
-      this.signingOut = false;
-      this.options.onFinished?.();
+      log.warn('Sign-out failed', { provider, attempt, error: reasonOf(err) });
+      failed = true;
     }
+    claudeSignInChanged();
+    const now = await this.askStatus(true);
+    const reason = failed ? 'failed' : this.environmentKey() ? 'environment_key' : now.signed_in === false ? undefined : 'failed';
+    this.signingOut = false;
+    this.options.onFinished?.(now);
+    this.result(provider, attempt, reason === undefined, reason, 'Sign-out result');
   }
 
   /** Stop whatever runs, without an answer: the connection it was for is gone. */
@@ -470,25 +523,64 @@ export class CliAuthRunner {
     if (code === 0) {
       current.accepting = true;
       this.clearTimers(current);
-      const ok = await this.acceptLogin(current);
-      this.finish(current, ok, ok ? undefined : 'failed');
+      await this.acceptLogin(current);
       return;
     }
     this.finish(current, false, current.codeSent ? 'wrong_code' : 'failed');
   }
 
   /** Make the normal sign-in the one runs use: only when it stands on its own, the stored key goes. */
-  private async acceptLogin(current: Attempt): Promise<boolean> {
-    if ((await this.status(false)).signed_in !== true) return false;
-    try {
-      (this.options.retireKey ?? defaultRetireKey)();
-    } catch (err) {
-      log.warn('Signed in, but the stored key could not be removed and is still used', { attempt: current.attempt, error: err instanceof Error ? err.name : 'Error' });
-      return false;
+  private async acceptLogin(current: Attempt): Promise<void> {
+    claudeSignInChanged();
+    const own = (await this.askStatus(false)).signed_in;
+    // No answer is enough only when no stored key would be given up for it.
+    if (own === false || (own === null && (this.options.hasKey ?? hasStoredKey)())) {
+      this.finish(current, false, 'failed', await this.askStatus(true));
+      return;
     }
-    const now = await this.status(true);
+    await this.useSignIn(current, () => (this.options.retireKey ?? defaultRetireKey)());
+  }
 
-    return now.signed_in === true && now.auth_method !== 'token';
+  /**
+   * Change the stored key and see that Claude is then signed in as asked. The change is undone when
+   * Claude says it is not; no answer at all is no refusal, since the command itself ended well.
+   */
+  private async useSignIn(current: Attempt, change: () => Undo): Promise<void> {
+    let undo: Undo;
+    try {
+      undo = change();
+    } catch (err) {
+      log.warn('The new sign-in could not be kept: the token file could not be changed', { attempt: current.attempt, error: reasonOf(err) });
+      this.finish(current, false, 'save_failed', await this.askStatus(true));
+      return;
+    }
+    const now = await this.askStatus(true);
+    if (now.signed_in === null) {
+      log.warn('Claude does not say how it is signed in; taking its clean end as the answer', { attempt: current.attempt });
+      const expires = current.method === 'token' ? storedKeyExpiry() : null;
+      this.finish(current, true, undefined, { signed_in: true, auth_method: current.method, auth_expires_at: expires });
+      return;
+    }
+    if (now.signed_in && (now.auth_method === 'token') === (current.method === 'token')) {
+      this.finish(current, true, undefined, now);
+      return;
+    }
+    try {
+      undo();
+      log.warn('Claude is not signed in with the new sign-in; the token file is as it was', { attempt: current.attempt });
+    } catch (err) {
+      log.warn('Claude is not signed in with the new sign-in, and the token file could not be put back', { attempt: current.attempt, error: reasonOf(err) });
+    }
+    this.finish(current, false, 'failed', await this.askStatus(true));
+  }
+
+  /** How Claude is signed in, asked again a few times when it gives no answer (a busy machine). */
+  private async askStatus(storedKey: boolean): Promise<ClaudeAuthState> {
+    for (let tries = 1; ; tries++) {
+      const now = await this.status(storedKey);
+      if (now.signed_in !== null || tries === STATUS_TRIES) return { ...now, auth_expires_at: now.auth_expires_at ?? null };
+      await new Promise((resolve) => setTimeout(resolve, this.options.statusRetryMs ?? STATUS_RETRY_MS));
+    }
   }
 
   private async exitedToken(current: Attempt, code: number | null): Promise<void> {
@@ -507,26 +599,18 @@ export class CliAuthRunner {
     this.clearTimers(current);
     current.key = null;
     current.output = '';
-    try {
-      (this.options.saveKey ?? defaultSaveKey)(key);
-    } catch (err) {
-      log.warn('Could not save the key of the sign-in for a year', { attempt: current.attempt, error: err instanceof Error ? err.name : 'Error' });
-      this.finish(current, false, 'failed');
-      return;
-    }
-    const now = await this.status(true);
-    const ok = now.signed_in === true && now.auth_method === 'token';
-    this.finish(current, ok, ok ? undefined : 'failed');
+    await this.useSignIn(current, () => (this.options.saveKey ?? defaultSaveKey)(key));
   }
 
-  private finish(current: Attempt, ok: boolean, reason?: CliAuthReason): void {
+  private finish(current: Attempt, ok: boolean, reason?: CliAuthReason, state?: ClaudeAuthState): void {
     if (current.finished) return;
     current.finished = true;
     current.output = '';
     current.key = null;
     this.clearTimers(current);
+    if (state !== undefined) this.options.onFinished?.(state);
     this.result(current.provider, current.attempt, ok, reason);
-    this.options.onFinished?.();
+    if (state === undefined) this.options.onFinished?.();
   }
 
   private result(provider: string, attempt: string, ok: boolean, reason?: CliAuthReason, line = 'Sign-in result'): void {

@@ -64,7 +64,10 @@ function runner(opts: { signedIn?: boolean | null; timeoutMs?: number; answerTim
       return { signed_in: opts.signedIn ?? true, auth_method: 'login' };
     },
     environmentKey: () => false,
-    retireKey: () => undefined,
+    checkKeyFile: () => undefined,
+    hasKey: () => false,
+    retireKey: () => () => undefined,
+    statusRetryMs: 0,
     timeoutMs: opts.timeoutMs,
     answerTimeoutMs: opts.answerTimeoutMs,
     onFinished: () => { finished++; },

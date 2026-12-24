@@ -326,10 +326,10 @@ This bridge implements [upstream sign-in (OAuth)](#upstream-sign-in-oauth). Abse
 #### Additive field: `cli_auth`
 
 ```json
-{ "type": "hello", "...": "...", "cli_auth": { "revision": 2 } }
+{ "type": "hello", "...": "...", "cli_auth": { "revision": 2, "methods": ["login", "token"] } }
 ```
 
-This bridge runs the CLI's own sign-in on request and relays its link and code ([Signing in the CLI](#signing-in-the-cli)). Absent from a bridge that predates it: a server must not send it `cli_auth_start`, `cli_auth_code` or `cli_auth_cancel`, and tells the person to sign in on the machine itself. Revision 2 adds the sign-in for a year (`cli_auth_start.method: "token"`) and `cli_auth_sign_out`; a server sends neither to a revision 1 bridge. The first release with this field announces revision 2; revision 1 was only used while it was built.
+This bridge runs the CLI's own sign-in on request and relays its link and code ([Signing in the CLI](#signing-in-the-cli)). Absent from a bridge that predates it: a server must not send it `cli_auth_start`, `cli_auth_code` or `cli_auth_cancel`, and tells the person to sign in on the machine itself. Revision 2 adds the sign-in for a year (`cli_auth_start.method: "token"`) and `cli_auth_sign_out`; a server sends neither to a revision 1 bridge. `methods` lists what this machine can run: `token` needs a pseudo-terminal and is left out where there is none (Windows), so an application offers only what works. Without `methods`, take both for revision 2. The first release with this field announces revision 2; revision 1 was only used while it was built.
 
 #### Additive field: `providers[].signed_in`
 
@@ -337,7 +337,11 @@ This bridge runs the CLI's own sign-in on request and relays its link and code (
 { "type": "hello", "...": "...", "providers": [{ "name": "claude", "...": "...", "signed_in": false }] }
 ```
 
-Whether the CLI is signed in: `true`, `false`, or `null` when the bridge cannot tell. Claude only, read from `claude auth status --json` (which exits 1 when nobody is signed in); a long-lived token counts as signed in. Checked at every detection (startup, after each handshake) and after every sign-in attempt; a change is sent as `providers_update`. Absent from a bridge that predates it and for the other CLIs: a server treats that as unknown.
+Whether the CLI is signed in: `true`, `false`, or `null` when the bridge cannot tell. Claude only, read from `claude auth status --json` (which exits 1 when nobody is signed in); a long-lived token counts as signed in. Checked at every detection (startup, after each handshake), after every sign-in attempt, after a turn that Claude refused on its sign-in, and every 30 seconds while the answer is `false`, so a sign-in made in a terminal is seen too; a change is sent as `providers_update`.
+
+`claude auth status` does not ask Anthropic, so it calls a revoked sign-in signed in. The bridge therefore remembers a sign-in that a turn was refused on and reports it `false`: a key from the token file until it is replaced, signed out or works again (kept beside the file under the key's fingerprint, so a restart does not forget it), any other sign-in for 15 minutes at most, because Claude may have renewed it by itself.
+
+The field is absent from a bridge that predates it and for the other CLIs: a server treats that as unknown.
 
 #### Additive fields: `providers[].auth_method`, `providers[].auth_expires_at`
 
@@ -2853,7 +2857,8 @@ Rules the bridge holds:
 - The link and the code are never logged, put in an error or kept after the attempt. A log line names the attempt id and the outcome only.
 - The sign-in that succeeded last is the one runs use. A stored key wins over Claude's own sign-in, so after `method: "login"` the bridge empties the stored key's line in its token file, and only after Claude reports, asked without that key, that it is signed in. Until then, and after any attempt that fails, the old key stays in use. Other named tokens in the file are left as they are.
 - Nothing is retried by itself. Every attempt ends in exactly one `cli_auth_result`.
-- After every attempt the bridge checks the sign-in again and sends `providers_update` when `signed_in` changed.
+- After every attempt the bridge checks the sign-in again and sends `providers_update` when it changed. For an attempt that got as far as changing the sign-in, that frame comes before the `cli_auth_result`, so a server that shows the result already knows the new state.
+- Before an attempt starts, the bridge checks that it can write its token file, when the attempt would change it. A change that Claude then does not confirm is undone: the old key is put back.
 
 ### Server → Bridge: `cli_auth_start`
 
@@ -2888,7 +2893,7 @@ The code the person copied from the sign-in page, written to the CLI's standard 
 { "type": "cli_auth_result", "provider": "claude", "attempt": "cla-1f2e3d", "ok": false, "reason": "wrong_code" }
 ```
 
-`ok: true` when the CLI exited cleanly and its status says it is signed in the way that was asked for, so from the next run on that sign-in is the one used. Otherwise `reason` is one of `wrong_code` (the CLI refused the code), `expired` (no code within 10 minutes, or a code for an attempt that is gone), `cancelled`, `already_running`, `not_supported`, `environment_key` (a key in the bridge's own environment, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, wins over any sign-in; the bridge cannot remove it, so it starts nothing: whoever set it on the machine removes it there and restarts the bridge) or `failed` (the CLI could not be started, ended without a code, or still reports no sign-in).
+`ok: true` when the CLI exited cleanly and its status says it is signed in the way that was asked for, so from the next run on that sign-in is the one used. A status that gives no answer is asked three times; after that the clean exit counts, except for a normal sign-in that would remove a stored key: the key then stays and the attempt is `failed`. Otherwise `reason` is one of `wrong_code` (the CLI refused the code), `expired` (no code within 10 minutes, or a code for an attempt that is gone), `cancelled`, `already_running`, `not_supported`, `environment_key` (a key in the bridge's own environment, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, wins over any sign-in; the bridge cannot remove it, so it starts nothing: whoever set it on the machine removes it there and restarts the bridge) `save_failed` (the machine cannot keep the new sign-in: its token file cannot be read or written, for example because others can read it or the disk is full; starting again does not help, and the bridge's log has the reason) or `failed` (the CLI could not be started, ended without a code, or still reports no sign-in).
 
 ### Server → Bridge: `cli_auth_cancel`
 
@@ -2904,7 +2909,7 @@ Stops the attempt; answered `cancelled`. A cancel for no running attempt is igno
 { "type": "cli_auth_sign_out", "provider": "claude", "attempt": "cla-9a8b7c" }
 ```
 
-Revision 2. Signs the CLI out on this machine: a sign-in that still waits is stopped first, the active slot of the token file is emptied and its record removed, and `claude auth logout` ends the CLI's own sign-in. Answered with one `cli_auth_result` (`ok: true` when the CLI reports no sign-in afterwards; `environment_key` when only a key in the bridge's own environment, which it cannot remove, is left; else `failed`), followed by a `providers_update`. Answered `already_running` while another sign-out runs or a sign-in that succeeded is being put to use.
+Revision 2. Signs the CLI out on this machine: a sign-in that still waits is stopped first, the active slot of the token file is emptied and its record removed, and `claude auth logout` ends the CLI's own sign-in. Answered with one `cli_auth_result` (`ok: true` when the CLI reports no sign-in afterwards; `environment_key` when only a key in the bridge's own environment, which it cannot remove, is left; else `failed`), with a `providers_update` before it. Answered `already_running` while another sign-out runs or a sign-in that succeeded is being put to use.
 
 ---
 
@@ -2944,7 +2949,7 @@ The server also tracks heartbeats. If no `ping` is received for 2x the heartbeat
 |------|---------|----------|
 | `invalid_token` | Connection token invalid or expired | User generates a new token in web UI |
 | `provider_unavailable` | Requested CLI not installed on bridge | Server falls back or notifies user |
-| `provider_error` | CLI exited with non-zero code | Retry or notify user |
+| `provider_error` | CLI exited with non-zero code, or its result was an error. A message that starts with `Authentication required` means that the CLI is not signed in or its sign-in was refused | Retry or notify user; for `Authentication required`, ask for a sign-in |
 | `session_lost` | A resume of the requested `cli_session_id` failed (session expired/cleared/created elsewhere) | Recoverable: server wipes the stored session and silently re-issues the turn fresh with history. No `done` follows |
 | `silence_timeout_exceeded` | Turn produced nothing for `silence_timeout` seconds; carries `limit_seconds` | Server notifies user, can retry |
 | `request_timeout_exceeded` | Turn ran past the `request_timeout` wall clock; carries `limit_seconds` | Server notifies user, can retry |

@@ -212,7 +212,7 @@ export interface HelloMessage {
   bridge_version: string;
   providers: ProviderCapability[];
   /** This bridge runs the CLI's own sign-in on request (`cli_auth_*`, PROTOCOL.md "Signing in the CLI"). */
-  cli_auth?: { revision: number };
+  cli_auth?: { revision: number; methods: ('login' | 'token')[] };
   /**
    * This bridge understands `options.accepts_input` and `turn_input`. Whether a
    * given turn actually runs with its input open is still confirmed per turn,
@@ -690,7 +690,7 @@ export interface CliAuthResultMessage {
   provider: string;
   attempt: string;
   ok: boolean;
-  reason?: 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'environment_key' | 'failed';
+  reason?: 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'environment_key' | 'save_failed' | 'failed';
 }
 
 export type BridgeToServerMessage =

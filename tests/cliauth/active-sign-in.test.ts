@@ -132,6 +132,16 @@ describe('a normal sign-in while a key for a year is stored', () => {
   });
 });
 
+describe('a token file the machine cannot use', () => {
+  it('ends the sign-in as save_failed before anything starts, and leaves the file alone', async () => {
+    tokenFile(`CLAUDE_CODE_OAUTH_TOKEN=${KEY}\n`);
+    chmodSync(file, 0o644);
+
+    expect(await signIn('good#state', 'token')).toMatchObject({ ok: false, reason: ptyCommand() === null ? 'not_supported' : 'save_failed' });
+    expect(readFileSync(file, 'utf8')).toBe(`CLAUDE_CODE_OAUTH_TOKEN=${KEY}\n`);
+  });
+});
+
 describe.skipIf(ptyCommand() === null)('a sign-in for a year, in a real pseudo-terminal', () => {
   it('takes over from a normal sign-in, also for a user whose shell refuses; signing out ends both', async () => {
     process.env['SHELL'] = '/bin/false';

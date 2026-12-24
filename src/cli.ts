@@ -758,7 +758,7 @@ const installCommand = program
   .option('--allow-native', 'Pass --allow-native to the service (see the main options)', false)
   .option('--local-tools', 'Pass --local-tools to the service (see the main options)', false)
   .option('--engram <url>', 'Engram\'s address (https://...), recorded as ENGRAM_URL so the service enrols this machine for vault secrets. Needs --local-tools.')
-  .option('--claude-env <file>', 'A 0600 file holding CLAUDE_CODE_OAUTH_TOKEN=<token> (from `claude setup-token`) for the service to sign Claude in with. Kept on a reinstall that does not name it; pass "" to drop it.')
+  .option('--claude-env <file>', 'A 0600 file holding CLAUDE_CODE_OAUTH_TOKEN=<token> (from `claude setup-token`) for the service to sign Claude in with. Kept on a reinstall that does not name it; pass "" to drop it: the service then reads ~/.ai-bridge/claude-token.env, where a sign-in for a year from the web application goes, when that exists.')
   .option('--no-self-update', 'Do not follow the version the server asks for; stay on the installed one until you change AI_BRIDGE_VERSION by hand')
   .option('--allow-web-search', 'Pass --allow-web-search to the service (see the main options)', false)
   .option('--machine-secrets', 'Record AI_BRIDGE_MACHINE_SECRETS=1 for the service, so the server may manage the secret store on this machine (see the main options). Given again on every install, or machine secrets are off.', false)
@@ -922,6 +922,16 @@ claudeTokenCommand
     }
   });
 
+/** How to stop using the token of `file`. The default file is read whenever it exists, so it cannot be dropped. */
+export function dropTokenAdvice(file: string): string {
+  const emptySlot = `make an empty slot active there (add the line \`${CLAUDE_TOKEN_KEY}_NONE=\`, then \`ai-bridge claude-token use none --file ${file}\`)`;
+  const fallback = defaultClaudeTokenFile();
+
+  return resolve(file) === resolve(fallback)
+    ? `To use the sign-in instead, sign Claude out from the web application, which removes this token and Claude's own sign-in, and sign in again; or ${emptySlot}.`
+    : `To use the sign-in instead, ${emptySlot}, or drop the file (\`install --claude-env ""\`; the bridge then reads ${fallback} when that exists).`;
+}
+
 /**
  * Where a long-lived token would override the CLI's own sign-in: this shell's
  * environment, or a token file a bridge reads with a filled active token. One
@@ -943,7 +953,7 @@ function claudeTokenOverrides(): string[] {
   for (const [file, who] of files) {
     const outcome = loadClaudeToken(file, {});
     if (outcome.status === 'loaded') {
-      lines.push(`${who.join(', ')}: Claude runs and usage use the long-lived token "${outcome.name}" from ${file}, which overrides this sign-in. To use the sign-in instead, make an empty slot active there (\`ai-bridge claude-token use <name> --file ${file}\`) or drop the file (\`install --claude-env ""\`).`);
+      lines.push(`${who.join(', ')}: Claude runs and usage use the long-lived token "${outcome.name}" from ${file}, which overrides this sign-in. ${dropTokenAdvice(file)}`);
     }
   }
   return lines;

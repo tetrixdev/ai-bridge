@@ -212,6 +212,74 @@ export function currentClaudeToken(): string | null {
   return probe[CLAUDE_TOKEN_KEY] || null;
 }
 
+/* ------------------------- sign-ins Claude refused ------------------------- */
+
+/** How long a refusal that is only in memory counts: its sign-in may have been renewed without us. */
+export const REFUSAL_MEMORY_MS = 15 * 60 * 1000;
+
+/** The sign-in one Claude run was started with, so its outcome is never held against a later one. */
+export interface ClaudeRunSignIn {
+  /** Fingerprint of the long-lived token; null for Claude's own sign-in. */
+  key: string | null;
+  change: number;
+}
+
+/** Counts the sign-ins and sign-outs made by this bridge. */
+let signInChanges = 0;
+let refusedInMemory: { key: string | null; until: number } | null = null;
+
+export function claudeRunSignIn(env: NodeJS.ProcessEnv): ClaudeRunSignIn {
+  const token = env[CLAUDE_TOKEN_KEY];
+
+  return { key: token ? tokenFingerprint(token) : null, change: signInChanges };
+}
+
+/** Somebody signed in or out: what was refused before says nothing about what is there now. */
+export function claudeSignInChanged(): void {
+  signInChanges++;
+  refusedInMemory = null;
+}
+
+/**
+ * Claude refused the sign-in of `run`. A key from the token file is remembered beside that file,
+ * by its fingerprint, until it is replaced or works again. Claude's own sign-in, and a key in the
+ * bridge's environment, are remembered in memory for a while. Throws when the file cannot be
+ * written; the refusal then counts in memory.
+ */
+export function noteClaudeSignInRefused(run: ClaudeRunSignIn, now: Date = new Date()): void {
+  if (run.change !== signInChanges) return;
+  const file = process.env[CLAUDE_TOKEN_KEY] ? null : configuredFile;
+  if (run.key === null || file === null) {
+    refusedInMemory = { key: run.key, until: now.getTime() + REFUSAL_MEMORY_MS };
+    return;
+  }
+  try {
+    writeRecords(file, [currentText(file)], { [run.key]: { ...readRecords(file)[run.key], refused_at: iso(now) } });
+  } catch (err) {
+    refusedInMemory = { key: run.key, until: now.getTime() + REFUSAL_MEMORY_MS };
+    throw err;
+  }
+}
+
+/** Claude answered on the sign-in of `run`, so an earlier refusal of it no longer counts. */
+export function noteClaudeSignInWorks(run: ClaudeRunSignIn): void {
+  if (run.change !== signInChanges) return;
+  if (refusedInMemory?.key === run.key) refusedInMemory = null;
+  const file = process.env[CLAUDE_TOKEN_KEY] ? null : configuredFile;
+  if (run.key === null || file === null) return;
+  const { refused_at, ...record } = readRecords(file)[run.key] ?? {};
+  if (refused_at !== undefined) writeRecords(file, [currentText(file)], { [run.key]: record });
+}
+
+/** Whether Claude refused the sign-in the next run would use. */
+export function claudeSignInIsRefused(now: Date = new Date()): boolean {
+  const token = currentClaudeToken();
+  const key = token === null ? null : tokenFingerprint(token);
+  if (refusedInMemory !== null && refusedInMemory.key === key && now.getTime() < refusedInMemory.until) return true;
+
+  return key !== null && configuredFile !== null && !process.env[CLAUDE_TOKEN_KEY] && readRecords(configuredFile)[key]?.refused_at !== undefined;
+}
+
 /* ------------------------- the claude-token command ------------------------- */
 
 export interface ClaudeTokenListing {
@@ -313,6 +381,9 @@ export interface ClaudeTokenRecord {
   expires_at: string;
 }
 
+/** What the record file holds of one key; `refused_at` (ISO 8601 UTC) once Claude refused it. */
+type StoredRecord = Partial<ClaudeTokenRecord> & { refused_at?: string };
+
 /** The records beside a token file, each under the fingerprint of the key it is about. Never a key. */
 export function claudeTokenRecordPath(path: string): string {
   return `${path}.meta.json`;
@@ -355,24 +426,23 @@ function currentText(path: string): string {
   const read = readPrivate(path);
   if ('text' in read) return read.text;
   if (read.status === 'too_open') throw new Error(`${path} can be read by others (mode ${read.mode})`);
-  if (!/ENOENT/.test(read.reason)) throw new Error(`cannot read ${path}`);
+  if (!/ENOENT/.test(read.reason)) throw new Error(`cannot read ${path}: ${read.reason}`);
   return '';
 }
 
-function readRecords(path: string): Record<string, ClaudeTokenRecord> {
+function readRecords(path: string): Record<string, StoredRecord> {
   try {
-    const parsed = JSON.parse(readFileSync(claudeTokenRecordPath(path), 'utf8')) as Record<string, Partial<ClaudeTokenRecord> | null>;
-    return Object.fromEntries(Object.entries(parsed).filter((e): e is [string, ClaudeTokenRecord] =>
-      typeof e[1]?.saved_at === 'string' && typeof e[1].expires_at === 'string'));
+    const parsed = JSON.parse(readFileSync(claudeTokenRecordPath(path), 'utf8')) as Record<string, StoredRecord | null>;
+    return Object.fromEntries(Object.entries(parsed).filter((e): e is [string, StoredRecord] => typeof e[1] === 'object' && e[1] !== null));
   } catch {
     return {};
   }
 }
 
 /** Keep only the records of keys that are in one of `texts`, with `added` among them. */
-function writeRecords(path: string, texts: string[], added: Record<string, ClaudeTokenRecord> = {}): void {
+function writeRecords(path: string, texts: string[], added: Record<string, StoredRecord> = {}): void {
   const present = new Set(texts.flatMap((text) => [...parseClaudeTokenFile(text).tokens.values()]).filter((t) => t !== '').map(tokenFingerprint));
-  const kept = Object.entries({ ...readRecords(path), ...added }).filter(([key]) => present.has(key));
+  const kept = Object.entries({ ...readRecords(path), ...added }).filter(([key, record]) => present.has(key) && Object.keys(record).length > 0);
   if (kept.length === 0) rmSync(claudeTokenRecordPath(path), { force: true });
   else writePrivateFile(claudeTokenRecordPath(path), `${JSON.stringify(Object.fromEntries(kept))}\n`);
 }
@@ -409,7 +479,45 @@ export function readClaudeTokenRecord(path: string): ClaudeTokenRecord | null {
   const read = readPrivate(path);
   const token = 'text' in read ? parseClaudeEnv(read.text) : null;
 
-  return token === null ? null : readRecords(path)[tokenFingerprint(token)] ?? null;
+  if (token === null) return null;
+  const { saved_at, expires_at } = readRecords(path)[tokenFingerprint(token)] ?? {};
+
+  return typeof saved_at === 'string' && typeof expires_at === 'string' ? { saved_at, expires_at } : null;
+}
+
+/**
+ * Throws, with the reason, when a key could not be saved in `path` now. Tried for real, with a
+ * file beside it, since that is how the file is replaced. The message never holds a key.
+ */
+export function checkClaudeTokenFile(path: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  withActiveSlot(currentText(path), 'x');
+  const real = existsSync(path) ? realpathSync(path) : path;
+  const probe = join(dirname(real), `.${basename(real)}.${randomBytes(6).toString('hex')}.check`);
+  try {
+    writePrivateFile(probe, 'x'.repeat(4096));
+  } finally {
+    rmSync(probe, { force: true });
+  }
+}
+
+/**
+ * Run `change` on the token file and give back how to undo it: the file and its records as they
+ * were, unless somebody else changed the file since.
+ */
+export function undoableClaudeTokenChange(path: string, change: () => void): () => void {
+  const existed = existsSync(path);
+  const before = currentText(path);
+  const records = readRecords(path);
+  change();
+  const after = currentText(path);
+
+  return () => {
+    if (currentText(path) !== after) return;
+    if (existed) writePrivateFile(path, before);
+    else rmSync(path, { force: true });
+    writeRecords(path, [before], records);
+  };
 }
 
 function iso(date: Date): string {

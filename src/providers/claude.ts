@@ -51,11 +51,11 @@
 import { createInterface } from 'node:readline';
 import type { InputClosedData, ModelInfo, TaskData, TaskPhase, TaskUsage } from '../protocol/types.js';
 import { ProviderAdapter, createFinalizer, type ExecutionContext, type AdapterStreamEvent } from './base.js';
-import { applyClaudeToken } from './claude-token.js';
+import { applyClaudeToken, claudeRunSignIn, noteClaudeSignInRefused, noteClaudeSignInWorks } from './claude-token.js';
 import { buildSpawnEnv, appendStderr, formatStderrMessage, resolveSystemPrompt } from './env.js';
 import { startTurnTimeouts, clearRequestTimeout, type TurnTimeouts } from './timeout.js';
 import { BRIDGE_MCP_SERVER_NAME, writeClaudeMcpConfig } from '../mcp/cli-config.js';
-import { resumeAwareErrorCode } from './session-error.js';
+import { claudeResultError } from './session-error.js';
 import { resumeModel } from './claude-model.js';
 import {
   boundArguments,
@@ -610,6 +610,9 @@ export class ClaudeAdapter extends ProviderAdapter {
       // The active long-lived token, read from its file now, so a switch
       // (`ai-bridge claude-token use`) reaches the next run without a restart.
       applyClaudeToken(env);
+      const signIn = claudeRunSignIn(env);
+      /** Claude's last message was its own report that the sign-in was refused. */
+      let markedRefused = false;
 
       // An input-open turn hands over its opening message as the first NDJSON
       // frame and keeps stdin open; every other turn writes the bare prompt
@@ -1022,6 +1025,25 @@ export class ClaudeAdapter extends ProviderAdapter {
       // the probe cache once per stderr chunk.
       let noticedFlagRejection = false;
 
+      const emitResultError = (result: Record<string, unknown>): void => {
+        const { code, message } = claudeResultError(result, markedRefused, context.cliSessionId);
+        onEvent({ event: 'error', data: { code, message } });
+      };
+
+      /** Remember whether Claude took the sign-in of this run: `claude auth status` cannot tell. */
+      const noteSignIn = (result: Record<string, unknown>): void => {
+        try {
+          if (claudeResultError(result, markedRefused, context.cliSessionId).refused) {
+            log.warn('Claude refused the sign-in of this run', { requestId });
+            noteClaudeSignInRefused(signIn);
+          } else if (result['is_error'] !== true && (num((result['usage'] as Record<string, unknown> | undefined)?.['output_tokens']) ?? 0) > 0) {
+            noteClaudeSignInWorks(signIn);
+          }
+        } catch (err) {
+          log.warn('Could not keep what Claude said of its sign-in', { error: err instanceof Error ? err.message : String(err) });
+        }
+      };
+
       /**
        * End an input-open turn from the one result standing for all it wrote:
        * an error first when that result failed — `session_lost` when a resumed
@@ -1029,16 +1051,7 @@ export class ClaudeAdapter extends ProviderAdapter {
        * carrying what the turn spent either way.
        */
       const settleFromResults = (combined: Record<string, unknown>): void => {
-        if (combined['is_error'] === true) {
-          const errs = Array.isArray(combined['errors']) ? combined['errors'] : [];
-          const errText = errs.length > 0
-            ? errs.join('; ')
-            : String(combined['subtype'] ?? 'Claude reported an error');
-          onEvent({
-            event: 'error',
-            data: { code: resumeAwareErrorCode(context.cliSessionId, errText), message: errText },
-          });
-        }
+        if (combined['is_error'] === true) emitResultError(combined);
         onEvent({ event: 'done', data: doneDataFrom(combined, model, providerVersion) });
       };
 
@@ -1112,16 +1125,7 @@ export class ClaudeAdapter extends ProviderAdapter {
           // A held result that FAILED still has to read as a failure. Falling
           // through to a bare `done` would turn the CLI reporting an error into
           // a turn that merely produced nothing.
-          if (heldResult['is_error'] === true) {
-            const errs = Array.isArray(heldResult['errors']) ? heldResult['errors'] : [];
-            const errText = errs.length > 0
-              ? errs.join('; ')
-              : String(heldResult['subtype'] ?? 'Claude reported an error');
-            onEvent({
-              event: 'error',
-              data: { code: resumeAwareErrorCode(context.cliSessionId, errText), message: errText },
-            });
-          }
+          if (heldResult['is_error'] === true) emitResultError(heldResult);
           onEvent({ event: 'done', data: doneDataFrom(heldResult, model, providerVersion) });
 
           return true;
@@ -1364,6 +1368,7 @@ export class ClaudeAdapter extends ProviderAdapter {
           // apart by whose they are (see callParent). Before the twin check:
           // this is bookkeeping, not output.
           const caller = parentOf(parsed).parent_tool_use_id;
+          if (caller === undefined) markedRefused = parsed['error'] === 'authentication_failed';
           if (caller !== undefined && Array.isArray(message['content'])) {
             for (const block of message['content'] as Array<Record<string, unknown>>) {
               if (block?.['type'] === 'tool_use' && typeof block['id'] === 'string') callParent.set(block['id'], caller);
@@ -1526,6 +1531,7 @@ export class ClaudeAdapter extends ProviderAdapter {
             origin,
             endsTurn: origin === null,
           });
+          noteSignIn(parsed);
 
           if (acceptsInput) {
             // Not the end of an input-open turn, whatever it says: the main
@@ -1626,22 +1632,11 @@ export class ClaudeAdapter extends ProviderAdapter {
               return;
             }
 
-            const errs = Array.isArray(parsed['errors']) ? parsed['errors'] : [];
-            const errText = errs.length > 0
-              ? errs.join('; ')
-              : String(parsed['subtype'] ?? 'Claude reported an error');
-
             // Blocks first: this path sets `settled` and returns, so the
             // finalizer's onBeforeFinalize never runs and anything still open
             // would never be closed.
             settleBlocks();
-            onEvent({
-              event: 'error',
-              data: {
-                code: resumeAwareErrorCode(context.cliSessionId, errText),
-                message: errText,
-              },
-            });
+            emitResultError(parsed);
             // The SAME metadata as a successful turn. A turn that fails still
             // spent tokens and money — often more than one that succeeds — and
             // this reported `{}`, so the cost of exactly the turns worth

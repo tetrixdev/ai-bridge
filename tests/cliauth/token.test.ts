@@ -60,13 +60,15 @@ class FakePty extends EventEmitter {
 let frames: Record<string, unknown>[];
 let ptys: FakePty[];
 let saved: string[];
+/** What the runner reported of the sign-in, and how many frames had been sent by then. */
+let reported: { state: unknown; before: number }[];
 let dir: string;
 
 const tick = () => new Promise((r) => setImmediate(r));
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-function runner(opts: { enterDelayMs?: number; answerTimeoutMs?: number; keySettleMs?: number; pty?: boolean; signedIn?: boolean | null; saveFails?: boolean; signOut?: () => Promise<void> } = {}): CliAuthRunner {
+function runner(opts: { enterDelayMs?: number; answerTimeoutMs?: number; keySettleMs?: number; pty?: boolean; signedIn?: boolean | null; saveFails?: boolean; unwritable?: boolean; signOut?: () => Promise<void> } = {}): CliAuthRunner {
   return new CliAuthRunner((m) => frames.push(m as unknown as Record<string, unknown>), {
     spawn: (command, args) => {
       const child = new FakePty(command, args);
@@ -77,7 +79,13 @@ function runner(opts: { enterDelayMs?: number; answerTimeoutMs?: number; keySett
     saveKey: (key) => {
       if (opts.saveFails) throw new Error(`disk full ${key}`);
       saved.push(key);
+      return () => { saved.pop(); };
     },
+    checkKeyFile: () => { if (opts.unwritable) throw new Error('/x/claude.env can be read by others (mode 644)'); },
+    hasKey: () => false,
+    retireKey: () => () => undefined,
+    statusRetryMs: 0,
+    onFinished: (state) => { if (state !== undefined) reported.push({ state, before: frames.length }); },
     status: async () => ({ signed_in: opts.signedIn === undefined ? true : opts.signedIn, auth_method: 'token' }),
     environmentKey: () => false,
     signOut: opts.signOut,
@@ -103,6 +111,7 @@ beforeEach(() => {
   frames = [];
   ptys = [];
   saved = [];
+  reported = [];
   dir = mkdtempSync(join(tmpdir(), 'aib-token-'));
   setLogFile(join(dir, 'bridge.log'));
 });
@@ -284,11 +293,37 @@ describe('a sign-in for a year', () => {
     expect(frames.at(-1)).toMatchObject({ ok: false, reason: 'wrong_code' });
   });
 
-  it('a key that cannot be saved is a failure, and the error names no key', async () => {
+  it('a key that cannot be saved is save_failed, and the log says why without the key', async () => {
     await signInForAYear(runner({ saveFails: true }));
     closeLogFile();
+    expect(frames.at(-1)).toMatchObject({ ok: false, reason: 'save_failed' });
+    const logged = readFileSync(join(dir, 'bridge.log'), 'utf8');
+    expect(logged).toContain('disk full [key]');
+    expect(logged).not.toContain('sk-ant-oat01');
+  });
+
+  it('a token file that cannot be written is save_failed before anybody signs in', () => {
+    runner({ unwritable: true }).handle({ type: 'cli_auth_start', provider: 'claude', attempt: 'a1', method: 'token' });
+    expect(ptys).toHaveLength(0);
+    expect(frames).toEqual([{ type: 'cli_auth_result', provider: 'claude', attempt: 'a1', ok: false, reason: 'save_failed' }]);
+  });
+
+  it('a new key Claude does not sign in with is taken back', async () => {
+    await signInForAYear(runner({ signedIn: false }));
+    expect(saved).toEqual([]);
     expect(frames.at(-1)).toMatchObject({ ok: false, reason: 'failed' });
-    expect(readFileSync(join(dir, 'bridge.log'), 'utf8')).not.toContain('sk-ant-oat01');
+  });
+
+  it('a status without an answer is no refusal: the key stays and the sign-in counts', async () => {
+    await signInForAYear(runner({ signedIn: null }));
+    await wait(30);
+    expect(saved).toEqual([KEY]);
+    expect(frames.at(-1)).toMatchObject({ ok: true });
+  });
+
+  it('reports the new state before the result', async () => {
+    await signInForAYear(runner());
+    expect(reported).toEqual([{ state: { signed_in: true, auth_method: 'token', auth_expires_at: null }, before: frames.length - 1 }]);
   });
 
   it('without a pseudo-terminal it is not_supported and nothing starts', () => {
