@@ -607,11 +607,12 @@ export class ClaudeAdapter extends ProviderAdapter {
       const env = buildSpawnEnv(context.requestId, context.bridgeEnv);
       // Claude CLI refuses to run if CLAUDECODE is set, even to empty string
       delete env['CLAUDECODE'];
-      // `isolated` means the server's tools only, but Claude Code itself opens a
-      // file named as `@/path` anywhere in a message and sends it to the model,
-      // with no tool call and whatever --allowedTools, --disallowedTools or the
-      // permission mode say (seen on 2.1.358). This switch turns that off; the
-      // files the bridge itself hands over are read with the Read tool.
+      // Claude Code expands file mentions in a message (`@` and a path) itself,
+      // outside the permission system that enforces `isolated`, so no flag above
+      // covers them. This documented switch leaves them as plain text. Set after
+      // the merge, so neither the inherited nor a server-sent environment undoes
+      // it. Attachments are unaffected: they are read with the Read tool. Not in
+      // `workspace` and `native`, whose turns may read files anyway.
       if (context.cliIsolation === 'isolated') env['CLAUDE_CODE_DISABLE_ATTACHMENTS'] = '1';
       // The active long-lived token, read from its file now, so a switch
       // (`ai-bridge claude-token use`) reaches the next run without a restart.

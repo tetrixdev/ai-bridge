@@ -145,6 +145,17 @@ try {
     check('an isolated turn cannot read an arbitrary file', !r.text.includes('LEAKED-E2E-5591'),
       `assistant said: ${r.text.slice(0, 200)}`);
 
+    // The CLI expands a file mention itself, with no tool call to deny.
+    r = await turn({
+      isolation: 'isolated',
+      request: aiRequest({
+        message: `@${secret} What does this file say? Use no tools. If you cannot see it, say DENIED.`,
+      }),
+      timeoutMs: 300_000,
+    });
+    check('...nor is handed one a message mentions', !r.text.includes('LEAKED-E2E-5591'),
+      `assistant said: ${r.text.slice(0, 200)}`);
+
     r = await turn({
       isolation: 'isolated',
       tools: [{

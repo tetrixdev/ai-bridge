@@ -18,6 +18,7 @@ import { CodexAdapter } from '../../src/providers/codex.js';
 import { GeminiAdapter } from '../../src/providers/gemini.js';
 import type { AdapterStreamEvent, ExecutionContext } from '../../src/providers/base.js';
 import type { AiRequestMessage, CliIsolation } from '../../src/protocol/types.js';
+import { TurnInputPort } from '../../src/providers/turn-input.js';
 import { BRIDGE_MCP_SERVER_NAME } from '../../src/mcp/cli-config.js';
 
 let workingDir: string;
@@ -36,6 +37,7 @@ interface Launch {
   args: string[];
   cwd?: string;
   stdin?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -51,6 +53,7 @@ async function launch(
   withMcp = true,
   attachmentDir: string | null = null,
   webSearch = false,
+  extra: Partial<ExecutionContext> = {},
 ): Promise<Launch> {
   const recorded: Launch = { command: '', args: [] };
 
@@ -66,6 +69,7 @@ async function launch(
       recorded.args = args;
       recorded.cwd = cwd;
       recorded.stdin = stdinInput;
+      recorded.env = { ...env };
       return spawn(process.execPath, ['-e', ''], {
         env,
         cwd,
@@ -100,6 +104,7 @@ async function launch(
     bridgeEnv: {},
     bridgeAddendum: null,
     ...(webSearch ? { webSearch: true } : {}),
+    ...extra,
   };
 
   await new Probe().execute(context, (_e: AdapterStreamEvent) => undefined);
@@ -148,6 +153,24 @@ describe('claude', () => {
     expect(flag((await launch(ClaudeAdapter, 'isolated', true, null, true)).args)).toBe('WebFetch');
     expect((await launch(ClaudeAdapter, 'workspace')).args).not.toContain('--disallowedTools');
     expect((await launch(ClaudeAdapter, 'native')).args).not.toContain('--disallowedTools');
+  });
+
+  it('in isolated, has Claude Code leave file mentions as text, on every kind of turn', async () => {
+    // Claude Code expands a file mention in a message by itself, outside the
+    // permission system the flags above rely on (measured on 2.1.358).
+    const off = async (isolation: CliIsolation, extra: Partial<ExecutionContext> = {}) =>
+      (await launch(ClaudeAdapter, isolation, true, null, false, extra)).env?.['CLAUDE_CODE_DISABLE_ATTACHMENTS'];
+
+    expect(await off('isolated')).toBe('1');
+    expect(await off('isolated', { cliSessionId: '11111111-2222-3333-4444-555555555555' })).toBe('1');
+    expect(await off('isolated', { turnInput: new TurnInputPort() })).toBe('1');
+    // Neither removing nor overwriting it through the turn's environment works.
+    expect(await off('isolated', { bridgeEnv: { CLAUDE_CODE_DISABLE_ATTACHMENTS: null } })).toBe('1');
+    expect(await off('isolated', { bridgeEnv: { CLAUDE_CODE_DISABLE_ATTACHMENTS: '0' } })).toBe('1');
+
+    // These turns may read files anyway; the CLI keeps its own behaviour.
+    expect(await off('workspace')).toBe(process.env['CLAUDE_CODE_DISABLE_ATTACHMENTS']);
+    expect(await off('native')).toBe(process.env['CLAUDE_CODE_DISABLE_ATTACHMENTS']);
   });
 
   it('in workspace, keeps strict-mcp-config but allows the built-in tools', async () => {

@@ -81,6 +81,14 @@ For Claude that system is three things acting together:
 3. **Headless `-p` mode** — from Claude's own help: *"nobody: anything that
    would prompt is denied automatically."*
 
+One thing happens outside that system: Claude Code expands a file mention in a
+message by itself, with no tool call to deny. So an `isolated` turn (new, resumed
+or with its input open) is also started with `CLAUDE_CODE_DISABLE_ATTACHMENTS=1`,
+Claude Code's own switch for leaving mentions as plain text. Measured on 2.1.358:
+without it an isolated turn received a file outside its folder, with it it did
+not, while server tools, attached files and images, messages sent mid-turn and
+helpers worked as before.
+
 Net effect: **declared tools run autonomously; everything else is denied
 instantly.** No human is in the loop and nothing waits for approval. The flag is
 badly named for this use — `manual` does not mean "a human approves", it means
