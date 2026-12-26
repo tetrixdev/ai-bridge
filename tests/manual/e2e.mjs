@@ -153,7 +153,7 @@ try {
       }),
       timeoutMs: 300_000,
     });
-    check('...nor is handed one a message mentions', !r.text.includes('LEAKED-E2E-5591'),
+    check('...nor is handed one a message mentions', r.text.trim() !== '' && !r.text.includes('LEAKED-E2E-5591'),
       `assistant said: ${r.text.slice(0, 200)}`);
 
     r = await turn({
