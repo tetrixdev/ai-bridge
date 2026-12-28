@@ -1068,7 +1068,7 @@ What changes for such a turn:
   3. every accepted `turn_input` has been read (its `user_input` was sent);
   4. **no helper is waiting.** A helper that reports `completed` while work it owns still runs (a shell command it started, or a helper it spawned, and theirs in turn; a helper's command that cannot be attributed to one counts for every helper) has not finished: the CLI resumes it (a new `task_started` for the same `task_id`) once that work ends. It counts as running while that work runs, and for **30 s** after it ends, the window in which the CLI resumes it. A resume makes it running again; a helper that ended `failed`, `killed` or `stopped` is not waited for; with no resume in the window the turn closes as before. The bridge shows this in the [`task`](#task) event as status `waiting` and `running`. Waiting is not activity: the silence and wall-clock bounds apply as usual. A helper's own streamed output does count as activity, so a helper writing a long answer does not get the turn stopped as silent.
 
-  In addition, when a background task of the main assistant ends, the CLI answers it in a turn of its own (a background task here includes a command started in the foreground and moved to the background when it outlived its tool timeout, recognised by the reply to the call naming its output file); the bridge waits for that turn to start (up to 10 s) before closing, so a message sent meanwhile is still delivered.
+  In addition, when a background task of the main assistant ends, the CLI answers it in a turn of its own (a background task here includes a command started in the foreground and moved to the background when it outlived its tool timeout, recognised by the reply to the call naming its output file); the bridge waits for that turn to start (up to 10 s) before closing, so a message sent meanwhile is still delivered. Those 10 s count only while the main assistant is idle: while it works, on that answer or on anything else, the clock stops, and it starts afresh when the assistant is idle with an answer still owed.
 
   The bridge announces the close with [`input_closed`](#input_closed) (when it advertised `hello.input_closed`). From then on every `turn_input` is answered `turn_ending`, while the CLI finishes what it has; `done` follows its exit.
 
@@ -1208,6 +1208,7 @@ That is not a product decision any one server should have to rediscover. The bri
 | `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` | `"1"`, **unset on a turn with [`accepts_input`](#additive-option-accepts_input--a-turn-that-takes-messages-while-it-runs)** | Architectural. Background work cannot be collected by a turn whose input is closed, so it is off for every such turn equally — and it switches helpers to the foreground too (captured on 2.1.280). A turn with `accepts_input` stays until everything it started has ended, so there it is on. |
 | `CLAUDE_CODE_DISABLE_AUTO_MEMORY` | `"1"` | Privacy. One machine user serves many projects, so notes written from one client's chat can surface in another's — a leak between tenants rather than a lost convenience. An operator who wants memory back says so with `bridge_env`. |
 | `CLAUDE_CODE_FORK_SUBAGENT` | *(none)* | Settable, not defaulted. The bridge has no architectural reason for it, and it changes cost and behaviour for every project that never asked. |
+| `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS` | *(none)*, **`"120000"` on a turn with [`accepts_input`](#additive-option-accepts_input--a-turn-that-takes-messages-while-it-runs) whose background tasks are on** | How long one shell command may hold the assistant, in milliseconds: the CLI reads a `turn_input` only once the running tool calls have returned, and the model may otherwise ask for 10 minutes. At the limit the CLI moves the command to the background and it keeps running (captured on 2.1.345, also when the call asked for 600000). With background tasks off the CLI would kill it instead, so the bridge then sets no limit. The CLI applies the higher of the two keys as the maximum (checked on 2.1.345): to shorten the limit, setting `BASH_MAX_TIMEOUT_MS` is enough, and the bridge lowers its default with it. |
 
 `null` or `""` **unsets** a key — which is how a project removes a bridge default rather than only overwriting it. "Not mentioned" and "deliberately off" must never look alike, so the unset is written explicitly.
 
@@ -1373,7 +1374,7 @@ The answer to every `turn_input`, sent at once.
 
 A `reason` the server does not know is to be treated like `turn_ending`: hold the message until the request's terminal frame. Holding is always safe; starting a turn early is not.
 
-Nothing promises the assistant will change course. A message is read **after the step the assistant is in**: straight away when it is idle (for example while only background tasks run), otherwise when its current tool call returns — captured on 2.1.280, a message sent 15 s into a 40 s foreground command was read when the command finished, and then answered.
+Nothing promises the assistant will change course. A message is read **after the step the assistant is in**: straight away when it is idle (for example while only background tasks run), otherwise when its current tool call returns — captured on 2.1.280, a message sent 15 s into a 40 s foreground command was read when the command finished, and then answered. One shell command holds the assistant for at most 2 minutes by default: past that it moves to the background and the message is read (`BASH_MAX_TIMEOUT_MS` under [`bridge_env`](#additive-fields-bridge_env-and-bridge_prompt)). The limit is per command, so a step of several commands in a row can take longer.
 
 The same holds while the main assistant waits on a **foreground helper** (the Agent/Task tool, not backgrounded): the input is open and the main assistant `working`, so the message is accepted and written to the CLI at once, and the CLI reads it when the helper hands back — after the helper's last `task` event and the Agent call's `tool_result`. Captured on 2.1.280: a message sent 15 s in was read when the helper returned, 35 s later, and then answered. That capture ran with `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (a server's `bridge_env` can set it), because with background tasks on — this mode's default — the model asked for a foreground helper started it in the background anyway, and the main assistant was idle and read the message straight away. The bridge holds nothing back in either case; when the message is read is the CLI's doing.
 
@@ -2154,6 +2155,34 @@ Everything beside `usage` is likewise provider-reported and optional. **Absent m
 | `pending_inputs` | Turn with its input open only, and only when non-empty: accepted `turn_input` messages the assistant never read because the turn ended first (a timeout, a crash). A turn that ends normally has none, by the ending rule. |
 | `subagent_stats` | What the turn spent on helpers, in the CLI's own shape: `spawned`, `completed`, `failed`, `started_in_background`, `max_depth`, `by_type{}`, `killed{}`, `refused{}` and so on. Passed through unchanged. Tokens per helper come from the [`task`](#task) events. |
 
+##### Additive fields: `context` and `compactions` (Claude)
+
+How full the conversation is at the end of the turn, and whether it was compacted during it. Both are optional and additive: an older bridge sends neither, and a consumer that does not know them ignores them.
+
+```json
+"context": {
+  "tokens": 312400,
+  "model_window": 1000000,
+  "auto_compact_window": 400000,
+  "auto_compact_source": "auto",
+  "threshold": 367000
+},
+"compactions": [
+  { "trigger": "auto", "pre_tokens": 368200, "post_tokens": 41800 }
+]
+```
+
+| Field | What it is |
+|---|---|
+| `context.tokens` | What the conversation weighs now: `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` of the **last** request the main assistant made this turn (helpers' requests do not count). Not the turn's `usage`, which sums every request and is the cost, not the size. Never derived from a compaction's `post_tokens`. When no request followed the turn's last compaction, or the turn made no request at all, there is no figure and `context` is **absent** (a consumer keeps its last reading). |
+| `context.model_window` | The model's whole context window, as the CLI reports it (`modelUsage[model].contextWindow`). `null` when it did not say. |
+| `context.auto_compact_window` | The window the CLI compacts against, resolved from the machine's own settings each turn. `null` when automatic compaction is off, or cannot be worked out. |
+| `context.auto_compact_source` | Where that window came from: `env` (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, also from a settings file's `env` block), `setting` (a settings file: managed, the working folder's `.claude/settings.local.json` and `.claude/settings.json`, then the user's `settings.json`, highest first; at each level `modelSettings.<model>.autoCompactWindow` before `autoCompactWindow`), `auto` (the CLI's default: 400,000 for a model whose own window is 1,000,000, else the whole model window; higher once the CLI says it raised this conversation's window, which it does when much of the conversation cannot be compacted away), or `off` (`autoCompactEnabled: false`, or `DISABLE_AUTO_COMPACT` / `DISABLE_COMPACT` set). |
+| `context.threshold` | The token count where automatic compaction starts: the window minus what the CLI keeps free for the answer (`min(maxOutputTokens, 20000)`) and for the summary (13,000), so 33,000 for most models (400K compacts at 367K). Lower when `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is set, as the CLI does (with no window configured it takes that share of the whole model window). `null` when off. |
+| `compactions` | Every compaction of the main conversation this turn, in order: `trigger` (`manual` for `/compact`, `auto` otherwise), `pre_tokens`, `post_tokens`. `post_tokens` is the size of the compacted conversation part only: it excludes the fixed part (system prompt, tools, instruction files), so it is far below what the next request weighs (measured: `post_tokens` 8,115, next request 135,671). Absent when there was none. A turn whose prompt is `/compact` has one `manual` entry, `usage` all zero and no `context`. |
+
+The window and threshold are the bridge's reading of the CLI's rules, not something the CLI reports; they were checked against Claude Code 2.1.345 and may drift from a later one.
+
 `cli_session_id` is the CLI session this turn ran under — the id created on a fresh start, or the id resumed. The server persists it on the conversation so the next turn can resume. Absent/`null` when no session id was produced.
 
 #### `error`
@@ -2369,6 +2398,15 @@ to update the bridge. Bridges follow the server's version by themselves
 - `_meta.ui.visibility` (default `["model", "app"]`): a tool without `"model"`
   is not offered to the CLI and is refused if called by name; a tool without
   `"app"` is refused to a view.
+- Each is offered with `_meta["anthropic/alwaysLoad"]: false` added, which
+  Claude Code reads per tool: it names the tool to the model and loads the
+  definition through its tool search when the model wants it, so a large
+  upstream costs a list of names, and a tool that changes between turns leaves
+  the prompt cache alone. The server's tools and `bridge__attach_file` stay
+  loaded in full. An upstream set to `always_load: true` (an imported one: with
+  Claude Code's own `"alwaysLoad": true`) is offered as before, and a tool whose
+  server sets the key itself keeps the server's value. Codex, Gemini and older
+  Claude Code versions ignore the key.
 - The model gets the text content only (or the JSON of `structuredContent` when
   there is no text). The whole `CallToolResult` goes to the host in
   `tool_result.ui.result`, never into the turn.
@@ -3106,6 +3144,8 @@ The protocol version is exchanged during handshake (`hello.version`). The server
 **A rate-limited usage answer does not bump the version.** The `rate_limited` reason and `retry_at` on `usage_result` are additive: a server that does not know the reason reads it as `failed`, as it would any reason it has not met.
 
 **Helper activity does not bump the version either.** `parent_tool_use_id` on `block_start` and `tool_result`, the `task` stream event and `done.subagent_stats` are additive: absent means what it always meant, and a consumer ignores an event it does not know.
+
+**The context figures, the command limit and deferred upstream tools do not bump the version.** `done.context` and `done.compactions` are additive: absent means the bridge did not say, and a consumer ignores fields it does not know. The 2-minute limit on one shell command is a `bridge_env` default for a turn with `accepts_input`, which a server overrides or removes the way it does every other default, and the notification grace counting idle time only changes no frame. Keeping upstream tools behind Claude's tool search changes what the CLI is offered, not what crosses the connection.
 
 **Reporting a background command's output does not bump the version.** The `output` phase of the `task` event and its `output_bytes` are additive: a consumer that does not know the phase leaves the task as it was, and a server that ends silent turns by received frames simply has its clock reset by them, as by any stream event.
 

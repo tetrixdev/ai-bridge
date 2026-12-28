@@ -297,6 +297,85 @@ describe('a turn that keeps its input open (accepts_input)', () => {
   });
 });
 
+describe('how long one command may hold the assistant', () => {
+  const DEFAULT = 'BASH_DEFAULT_TIMEOUT_MS';
+  const MAX = 'BASH_MAX_TIMEOUT_MS';
+  const flat = (text: string) => text.replace(/\s+/g, ' ');
+
+  it('is two minutes on a turn that takes messages, and the CLI\'s own on any other', () => {
+    const open = resolveBridgeEnv(undefined, { acceptsInput: true }).values;
+    expect(open[MAX]).toBe('120000');
+    expect(open[DEFAULT]).toBe('120000');
+
+    const closed = resolveBridgeEnv().values;
+    expect(MAX in closed).toBe(false);
+    expect(DEFAULT in closed).toBe(false);
+  });
+
+  it('is not set when background tasks are off: the CLI would kill the command', () => {
+    const { values } = resolveBridgeEnv({ [BACKGROUND]: '1' }, { acceptsInput: true });
+    expect(MAX in values).toBe(false);
+    expect(DEFAULT in values).toBe(false);
+  });
+
+  it('can be changed or removed by the server', () => {
+    const changed = resolveBridgeEnv({ [MAX]: '300000' }, { acceptsInput: true });
+    expect(changed.values[MAX]).toBe('300000');
+    expect(changed.rejected).toEqual([]);
+    expect(resolveBridgeEnv({ [MAX]: null }, { acceptsInput: true }).values[MAX]).toBeNull();
+  });
+
+  it('is told to the assistant and to its helpers, as resolved', () => {
+    const values = resolveBridgeEnv(undefined, { acceptsInput: true }).values;
+    const main = flat(buildBridgeAddendum(values, { acceptsInput: true }));
+    expect(main).toContain('holds you for at most 2 minutes');
+    expect(main).toContain("The person's messages wait while a command runs in the foreground");
+    expect(main).toContain('put the wait itself (`gh run watch`, an `until` loop that ends) in the background');
+    expect(main).toContain('A wait of a few seconds, such as for a container to start, is fine in the foreground');
+    expect(main).not.toContain('10 at most');
+    expect(flat(buildHelperAddendum(values))).toContain('holds you for at most 2 minutes');
+
+    const longer = resolveBridgeEnv({ [MAX]: '300000' }, { acceptsInput: true }).values;
+    expect(flat(buildBridgeAddendum(longer, { acceptsInput: true }))).toContain('holds you for at most 5 minutes');
+  });
+
+  // Claude Code 2.1.345 holds for the HIGHER of the two keys (default 12000 with max 4000 held for 12 s).
+  it('honours a server that sets only a shorter maximum', () => {
+    const { values } = resolveBridgeEnv({ [MAX]: '60000' }, { acceptsInput: true });
+    expect(values[DEFAULT]).toBe('60000');
+    expect(flat(buildBridgeAddendum(values, { acceptsInput: true }))).toContain('holds you for at most 1 minute**');
+  });
+
+  it('names the limit that applies when the default is above the maximum', () => {
+    const { values } = resolveBridgeEnv({ [DEFAULT]: '600000' }, { acceptsInput: true });
+    expect(flat(buildBridgeAddendum(values, { acceptsInput: true }))).toContain('holds you for at most 10 minutes');
+    expect(flat(buildHelperAddendum(values))).toContain('holds you for at most 10 minutes');
+
+    const unsetDefault = resolveBridgeEnv({ [DEFAULT]: null, [MAX]: '60000' }, { acceptsInput: true }).values;
+    expect(flat(buildBridgeAddendum(unsetDefault, { acceptsInput: true }))).toContain('holds you for at most 2 minutes');
+  });
+
+  it('names a server\'s own limits on a turn where the CLI stops the command', () => {
+    const { values } = resolveBridgeEnv({ [DEFAULT]: '300000', [MAX]: '1800000' });
+    for (const text of [buildBridgeAddendum(values), buildHelperAddendum(values)]) {
+      expect(flat(text)).toContain('5 minutes');
+      expect(flat(text)).toContain('30 minutes at most');
+      expect(flat(text)).not.toContain('10 at most');
+    }
+  });
+
+  it('keeps the old wording where no limit is set', () => {
+    const cases: Array<Record<string, string | null>> = [{ [BACKGROUND]: '1' }, { [MAX]: null }];
+    for (const overrides of cases) {
+      const values = resolveBridgeEnv(overrides, { acceptsInput: true }).values;
+      const main = flat(buildBridgeAddendum(values, { acceptsInput: true }));
+      expect(main).toContain('2 minutes by default, 10 at most');
+      expect(main).not.toContain('moves to the background and keeps running');
+    }
+    expect(flat(buildHelperAddendum(resolveBridgeEnv().values))).toContain('10 at most');
+  });
+});
+
 describe('validateBridgePrompt()', () => {
   it('accepts an absent spec — the common case needs no field at all', () => {
     expect(validateBridgePrompt(undefined)).toBeNull();
