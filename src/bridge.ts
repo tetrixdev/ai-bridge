@@ -18,6 +18,9 @@
 
 import { MCP_APPS_BRIDGE_REVISION, MCP_APPS_SPEC, UpstreamError, UpstreamHub, type SecretRef, type UpstreamConfig } from './mcp/upstream.js';
 import { MCP_UPSTREAM_AUTH_REVISION } from './mcp/oauth.js';
+import { claudeAuthState, CLI_AUTH_REVISION, CliAuthRunner, type ClaudeAuthState } from './cliauth/claude.js';
+import { ptyCommand } from './cliauth/token.js';
+import { claudeSignInStamp } from './providers/claude-token.js';
 import { createReadStream, statSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { basename, join } from 'node:path';
@@ -26,6 +29,8 @@ import WebSocket from 'ws';
 import type {
   ProviderCapability,
   BridgeToServerMessage,
+  CliAuthRequiredMessage,
+  CliAuthResultMessage,
   StreamMessage,
   ServerToBridgeMessage,
   AiRequestMessage,
@@ -71,6 +76,7 @@ import { BridgeMcpServer } from './mcp/server.js';
 import { rootPaths, toWorkspaceRefs, type AllowedRoot } from './workspace/allowlist.js';
 import { resolveWorkingDir, WORKING_DIR_CHANGED } from './workspace/resolve.js';
 import {
+  AUTHENTICATION_REQUIRED,
   resolveBridgeEnv,
   resolveBridgeAddendum,
   DEFAULT_SILENCE_TIMEOUT_SECONDS,
@@ -252,6 +258,9 @@ export interface BridgeOptions {
   secretsDir?: string;
   /** How often the store's ends are swept while the bridge runs; default 60 s. For tests. */
   secretsSweepMs?: number;
+
+  /** How often a Claude that is not signed in is looked at again. A seam for tests; default CLAUDE_RECHECK_MS. */
+  claudeRecheckMs?: number;
 }
 
 const DEFAULT_HEARTBEAT_SECONDS = 30;
@@ -491,6 +500,9 @@ interface AdoptedPosture {
  */
 const MAX_FRAME_BYTES = 900 * 1024;
 
+/** Somebody may sign Claude in from a terminal, which nothing tells the bridge. */
+const CLAUDE_RECHECK_MS = 30 * 1000;
+
 export class Bridge extends EventEmitter<BridgeEvents> {
   private ws: WebSocket | null = null;
   private readonly serverUrl: string;
@@ -503,6 +515,19 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   // failure, so a CLI installed or removed mid-life is picked up without a
   // bridge restart. See refreshProviders().
   private providers: ProviderCapability[];
+  private readonly cliAuth: CliAuthRunner;
+  /** `cli_auth_*` answers of an attempt that went on while the connection was down (see sendCliAuth). */
+  private heldCliAuth: (CliAuthRequiredMessage | CliAuthResultMessage)[] = [];
+  private providerRefresh = 0;
+  /** The newest look at how Claude is signed in; an older one that ends later is dropped. */
+  private claudeCheck = 0;
+  private claudeChecksRunning = 0;
+  /** What the server was last told of the providers (see providerSignature). */
+  private advertisedProviders = '';
+  private claudeRecheckTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly claudeRecheckMs: number;
+  /** The sign-in files as they were at the last look at Claude's sign-in. */
+  private claudeStamp = claudeSignInStamp();
   private readonly adapters: Map<string, ProviderAdapter>;
   private readonly toolResolver = new ToolResolver();
   private readonly localExecution: LocalExecutionConfig;
@@ -734,6 +759,13 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     this.token = options.token;
     this.onTokenRefreshed = options.onTokenRefreshed;
     this.providers = options.providers;
+    this.cliAuth = new CliAuthRunner((message) => this.sendCliAuth(message), {
+      onFinished: (state) => {
+        if (state === undefined || state.signed_in === null) void this.recheckClaude();
+        else this.applyClaudeAuth(state);
+      },
+    });
+    this.claudeRecheckMs = options.claudeRecheckMs ?? CLAUDE_RECHECK_MS;
     this.adapters = options.adapters;
     // Absent means off. A server cannot turn this on by sending a field.
     this.localExecution = options.localExecution ?? LOCAL_EXECUTION_OFF;
@@ -1395,6 +1427,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
 
     this.startAttachmentSweeps();
     this.startSecretSweeps();
+    this.startClaudeRechecks();
     // Once per process, like the sweeps: reconnects to the server come through
     // here too, and the upstream connections outlive them. Started in the
     // background; their tools join the bridge's own as each one comes up.
@@ -1457,13 +1490,33 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   }
 
   /**
+   * See whether what the server believes of Claude's sign-in is still so: while that is "not signed in",
+   * and once its files changed (a terminal, another bridge of this user). Once per process.
+   */
+  private startClaudeRechecks(): void {
+    if (this.claudeRecheckTimer !== null) return;
+    this.claudeRecheckTimer = setInterval(() => {
+      const claude = this.providers.find((p) => p.name === 'claude');
+      if (!claude?.available || (claude.signed_in !== false && claudeSignInStamp() === this.claudeStamp)) return;
+      if (!this.canWriteStream() || this.cliAuth.running() || this.claudeChecksRunning > 0) return;
+      void this.recheckClaude();
+    }, this.claudeRecheckMs);
+    this.claudeRecheckTimer.unref();
+  }
+
+  /**
    * Gracefully disconnect from the server.
    */
   async disconnect(): Promise<void> {
     this.isShuttingDown = true;
+    this.cliAuth.stopAll();
     if (this.attachmentSweepTimer !== null) {
       clearInterval(this.attachmentSweepTimer);
       this.attachmentSweepTimer = null;
+    }
+    if (this.claudeRecheckTimer !== null) {
+      clearInterval(this.claudeRecheckTimer);
+      this.claudeRecheckTimer = null;
     }
     if (this.secretSweepTimer !== null) {
       clearInterval(this.secretSweepTimer);
@@ -1505,7 +1558,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
   /**
    * Nothing is in progress: no turn (a sub-agent runs inside one), no turn
    * still stopping, no upload arriving, no file going out either way, no app
-   * call. What self-update waits for before it restarts the bridge.
+   * call, no sign-in. What self-update waits for before it restarts the bridge.
    */
   isIdle(): boolean {
     return this.activeRequests.size === 0
@@ -1515,6 +1568,8 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       && this.fileReads.size === 0
       && this.transfers.size === 0
       && this.appSupervisor.inFlight() === 0
+      // The person is at the sign-in page: a restart would lose the attempt.
+      && !this.cliAuth.running()
       // Frames the server has not confirmed yet would be lost with a restart.
       && !this.outbox.hasUnconfirmed();
   }
@@ -1653,6 +1708,12 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       case 'files_move':
       case 'files_purge':
         void this.handleSpaceFiles(message);
+        break;
+      case 'cli_auth_start':
+      case 'cli_auth_code':
+      case 'cli_auth_cancel':
+      case 'cli_auth_sign_out':
+        this.cliAuth.handle(message);
         break;
       case 'secret_list':
       case 'secret_put':
@@ -2158,6 +2219,7 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     // Advertise only providers whose CLI was actually detected — the server
     // should never offer the user a provider this machine cannot run.
     const availableProviders = this.providers.filter((p) => p.available);
+    this.advertisedProviders = providerSignature(this.providers);
     const runningTurns = this.graceTimer !== null ? this.outbox.runningTurns() : [];
     const hello: BridgeToServerMessage = {
       type: 'hello',
@@ -2191,6 +2253,9 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       // Upstream sign-in (OAuth) for --mcp-upstreams servers (src/mcp/oauth.ts):
       // welcome.upstream_oauth, upstream_status, upstream_auth_* frames.
       mcp_upstream_auth: { revision: MCP_UPSTREAM_AUTH_REVISION },
+      // The CLI's own sign-in, relayed (src/cliauth/claude.ts): cli_auth_* frames.
+      // The sign-in for a year needs a pseudo-terminal, which not every machine has.
+      cli_auth: { revision: CLI_AUTH_REVISION, methods: ptyCommand() === null ? ['login'] : ['login', 'token'] },
       // A space's kept files (spacefiles/store.ts): the revision of those frames.
       space_files: SPACE_FILES_REVISION,
       // App backends reach only their declared hosts (apps/guard.ts, apps/egress.ts).
@@ -2271,6 +2336,8 @@ export class Bridge extends EventEmitter<BridgeEvents> {
    * disrupt an active connection.
    */
   private async refreshProviders(): Promise<void> {
+    const run = ++this.providerRefresh;
+    const check = ++this.claudeCheck;
     let detected: ProviderCapability[];
     try {
       detected = await detectProviders();
@@ -2287,30 +2354,53 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     // UI's model dropdowns. Mirror the startup model-population in cli.ts.
     await this.populateModels(detected);
 
-    const signature = (list: ProviderCapability[]): string =>
-      list
-        .filter((p) => p.available)
-        .map((p) => p.name)
-        .sort()
-        .join(',');
+    // One started later knows better.
+    if (run !== this.providerRefresh) return;
 
-    const before = signature(this.providers);
-    const after = signature(detected);
+    const known = this.providers.find((p) => p.name === 'claude');
+    const claude = detected.find((p) => p.name === 'claude');
+    // The same for Claude's sign-in, which is also looked at apart from this; and no answer is no news.
+    if (claude?.available && typeof known?.signed_in === 'boolean' && (check !== this.claudeCheck || claude.signed_in === null)) {
+      claude.signed_in = known.signed_in;
+      claude.auth_method = known.auth_method;
+      claude.auth_expires_at = known.auth_expires_at;
+    }
     this.providers = detected;
+    this.advertiseProviders();
+  }
 
-    if (before === after) {
-      return;
-    }
+  /** Ask only Claude how it is signed in, and tell the server when that changed. */
+  private async recheckClaude(): Promise<void> {
+    const check = ++this.claudeCheck;
+    this.claudeChecksRunning++;
+    const stamp = claudeSignInStamp();
+    const state = await claudeAuthState();
+    this.claudeChecksRunning--;
+    if (check !== this.claudeCheck || state.signed_in === null) return;
+    this.claudeStamp = stamp;
+    this.applyClaudeAuth(state);
+  }
 
+  private applyClaudeAuth(state: ClaudeAuthState): void {
+    this.claudeCheck++;
+    this.providers = this.providers.map((p) => (p.name === 'claude' && p.available ? { ...p, ...state } : p));
+    this.advertiseProviders();
+  }
+
+  /** Send `providers_update` when the server was last told something else. */
+  private advertiseProviders(): void {
+    const before = this.advertisedProviders;
+    const after = providerSignature(this.providers);
+    // Not welcomed: the next hello or welcome says it.
+    if (before === after || !this.canWriteStream()) return;
+
+    this.advertisedProviders = after;
     log.info('Available providers changed', { before: before || '(none)', after: after || '(none)' });
-
-    if (this.isConnected()) {
-      this.send({
-        type: 'providers_update',
-        providers: detected.filter((p) => p.available),
-      });
-      log.info('Sent providers_update to server');
-    }
+    this.send({
+      type: 'providers_update',
+      providers: this.providers.filter((p) => p.available),
+    });
+    log.info('Sent providers_update to server');
   }
 
   /**
@@ -2548,6 +2638,12 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     // Upstream sign-in: upstream_status once now, and a sign-in link for each
     // OAuth upstream that needs one, through this server's redirect address.
     this.upstream?.serverConnected(upstreamRedirectUri(message));
+
+    // What changed since the hello, before the result of a sign-in that changed it.
+    this.advertiseProviders();
+    const heldCliAuth = this.heldCliAuth;
+    this.heldCliAuth = [];
+    for (const held of heldCliAuth) this.send(held);
 
     // Re-probe the local CLIs now that the handshake is fully complete. The
     // hello above already advertised the last-known set; if detection now
@@ -3253,6 +3349,10 @@ export class Bridge extends EventEmitter<BridgeEvents> {
           if (errorCode === 'provider_spawn_error') {
             void this.refreshProviders();
           }
+          const message = (event.data as { message?: string }).message;
+          if (request.provider === 'claude' && message?.startsWith(AUTHENTICATION_REQUIRED)) {
+            void this.recheckClaude();
+          }
         }
         this.sendStreamEvent(request_id, event.event, event.data);
       });
@@ -3583,6 +3683,19 @@ export class Bridge extends EventEmitter<BridgeEvents> {
     log.debug('Message sent', { type: message.type, bytes: Buffer.byteLength(encoded.payload, 'utf8') });
   }
 
+  /**
+   * A sign-in goes on through a dropped connection, so what it had to say waits for the next
+   * welcome. An attempt that ended needs its link no longer: only its result is kept.
+   */
+  private sendCliAuth(message: BridgeToServerMessage): void {
+    if ((message.type !== 'cli_auth_required' && message.type !== 'cli_auth_result') || this.canWriteStream()) {
+      this.send(message);
+
+      return;
+    }
+    this.heldCliAuth = [...this.heldCliAuth.filter((held) => held.attempt !== message.attempt), message].slice(-10);
+  }
+
   /** Write a message now if connected and welcomed, else drop it: never numbered or kept. */
   private sendOnce(message: BridgeToServerMessage): void {
     if (!this.canWriteStream()) {
@@ -3853,6 +3966,15 @@ export class Bridge extends EventEmitter<BridgeEvents> {
       data,
     });
   }
+}
+
+/** What makes the server's picture of the providers out of date when it changes. */
+function providerSignature(providers: ProviderCapability[]): string {
+  return providers
+    .filter((p) => p.available)
+    .map((p) => `${p.name}:${String(p.signed_in ?? '')}:${p.auth_method ?? ''}:${p.auth_expires_at ?? ''}`)
+    .sort()
+    .join(',');
 }
 
 /** welcome.upstream_oauth.redirect_uri when it is an absolute http(s) URL; null otherwise. */

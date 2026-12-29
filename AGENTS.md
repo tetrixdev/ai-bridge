@@ -79,6 +79,7 @@ Node 22 or newer (CI runs 22 and 24).
 | `src/local/` | Local tools: Engram device client, vault decryption, sandbox, scrubbing |
 | `src/apps/` | Engram app backends: supervisor, network and code fence, egress relay |
 | `src/spacefiles/` | Space files kept on this machine |
+| `src/cliauth/` | Claude's own sign-in run on request: `claude auth login`, `claude setup-token`, the `cli_auth_*` frames |
 | `src/secrets/` | Machine secrets: the store in `~/.ai-bridge/secrets`, the `secret_*` frames, `aib secret` |
 | `src/selfupdate/` | Following `desired_bridge_version` under systemd |
 | `src/service/` | Installing bridges as systemd user services / launch agents |
@@ -116,6 +117,8 @@ Node 22 or newer (CI runs 22 and 24).
 - 0026 Releases publish to npm by trusted publishing (OIDC, npm 11, no `NPM_TOKEN`); the trusted publisher on npmjs.com names `ci.yml`.
 - 0027 Codex turns run on `codex exec --json` with the prompt on stdin; only `usage_request` asks `codex app-server`.
 - 0028 `--mcp-from-claude`: Claude Code's user-scope MCP servers join the upstreams, per bridge, off unless the operator opts in.
+- 0029 Claude's own sign-in may be relayed for the person's own account (`cli_auth_*`): link out, code in; no password, no automated step at Anthropic.
+- 0030 The bridge may run `claude setup-token` for the person (`cli_auth` revision 2); the key goes into the token file of 0017 and never leaves the machine; the sign-in made last is the one in use.
 
 Full records and status: [docs/decisions/README.md](docs/decisions/README.md).
 Before changing what one covers, read it; if your change contradicts an

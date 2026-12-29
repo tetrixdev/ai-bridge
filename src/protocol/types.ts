@@ -41,6 +41,12 @@ export interface ProviderCapability {
   supports_session_resume: boolean;
   /** Available models for this provider (populated after detection) */
   models?: ModelInfo[];
+  /** Whether the CLI is signed in: true, false, or null when the bridge cannot tell. Claude only. */
+  signed_in?: boolean | null;
+  /** How it is signed in: its own sign-in, a long-lived key, or null: not, or some other way (cli_auth revision 2). */
+  auth_method?: 'login' | 'token' | null;
+  /** ISO 8601 UTC end of a key the bridge saved itself (saved + 365 days), else null. */
+  auth_expires_at?: string | null;
 }
 
 /** A tool definition following JSON Schema for parameters. */
@@ -205,6 +211,8 @@ export interface HelloMessage {
   version: string;
   bridge_version: string;
   providers: ProviderCapability[];
+  /** This bridge runs the CLI's own sign-in on request (`cli_auth_*`, PROTOCOL.md "Signing in the CLI"). */
+  cli_auth?: { revision: number; methods: ('login' | 'token')[] };
   /**
    * This bridge understands `options.accepts_input` and `turn_input`. Whether a
    * given turn actually runs with its input open is still confirmed per turn,
@@ -666,7 +674,28 @@ export type UpstreamAuthResultMessage =
   | { type: 'upstream_auth_result'; server: string; state: string | null; ok: true }
   | { type: 'upstream_auth_result'; server: string; state: string | null; ok: false; code: UpstreamAuthResultCode; error: string };
 
+/** The link the CLI's sign-in printed, for the person to open (PROTOCOL.md, "Signing in the CLI"). */
+export interface CliAuthRequiredMessage {
+  type: 'cli_auth_required';
+  provider: string;
+  attempt: string;
+  authorization_url: string;
+  /** ISO 8601 UTC: the attempt is stopped then unless a code arrived. */
+  expires_at: string;
+}
+
+/** How one sign-in attempt ended; exactly one per attempt. */
+export interface CliAuthResultMessage {
+  type: 'cli_auth_result';
+  provider: string;
+  attempt: string;
+  ok: boolean;
+  reason?: 'wrong_code' | 'expired' | 'cancelled' | 'already_running' | 'not_supported' | 'environment_key' | 'save_failed' | 'failed';
+}
+
 export type BridgeToServerMessage =
+  | CliAuthRequiredMessage
+  | CliAuthResultMessage
   | UpstreamStatusMessage
   | UpstreamAuthRequiredMessage
   | UpstreamAuthResultMessage
@@ -1363,7 +1392,41 @@ export interface StreamAckMessage {
   closed?: boolean;
 }
 
+/** Start the CLI's own sign-in for one provider; one attempt at a time. */
+export interface CliAuthStartMessage {
+  type: 'cli_auth_start';
+  provider: string;
+  attempt: string;
+  /** Revision 2: `token` is the sign-in for a year; absent means `login`. */
+  method?: 'login' | 'token';
+}
+
+/** The code the person got at the end of the sign-in, written to the CLI unchanged. */
+export interface CliAuthCodeMessage {
+  type: 'cli_auth_code';
+  provider: string;
+  attempt: string;
+  code: string;
+}
+
+export interface CliAuthCancelMessage {
+  type: 'cli_auth_cancel';
+  provider: string;
+  attempt: string;
+}
+
+/** Revision 2: sign the CLI out on this machine, its key and its own sign-in. */
+export interface CliAuthSignOutMessage {
+  type: 'cli_auth_sign_out';
+  provider: string;
+  attempt: string;
+}
+
 export type ServerToBridgeMessage =
+  | CliAuthStartMessage
+  | CliAuthCodeMessage
+  | CliAuthCancelMessage
+  | CliAuthSignOutMessage
   | StreamAckMessage
   | UpstreamAuthStartMessage
   | UpstreamAuthCodeMessage
